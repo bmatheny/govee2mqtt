@@ -309,3 +309,63 @@ impl EntityInstance for DeviceStatusDiagnostic {
         Ok(())
     }
 }
+
+/// The water tank state reported over the IoT feed:
+/// "OK", "Tank Not Placed", "Out of Water" or "Unknown 0xNN"
+pub struct WaterTankSensor {
+    sensor: SensorConfig,
+    device_id: String,
+    state: StateHandle,
+}
+
+impl WaterTankSensor {
+    pub fn new(device: &ServiceDevice, state: &StateHandle) -> Self {
+        let unique_id = format!("sensor-{id}-gv2mqtt-water-tank", id = topic_safe_id(device));
+
+        Self {
+            sensor: SensorConfig {
+                base: EntityConfig {
+                    availability_topic: availability_topic(),
+                    name: Some("Water Tank".to_string()),
+                    entity_category: None,
+                    origin: Origin::default(),
+                    device: Device::for_device(device),
+                    unique_id: unique_id.clone(),
+                    device_class: None,
+                    icon: Some("mdi:water-outline".to_string()),
+                },
+                state_topic: format!("gv2mqtt/sensor/{unique_id}/state"),
+                state_class: None,
+                unit_of_measurement: None,
+                json_attributes_topic: None,
+            },
+            device_id: device.id.to_string(),
+            state: state.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn config(&self) -> &SensorConfig {
+        &self.sensor
+    }
+}
+
+#[async_trait]
+impl EntityInstance for WaterTankSensor {
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        self.sensor.publish(state, client).await
+    }
+
+    async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
+        let device = self
+            .state
+            .device_by_id(&self.device_id)
+            .await
+            .expect("device to exist");
+
+        if let Some(tank) = device.water_tank() {
+            self.sensor.notify_state(client, &tank.label()).await?;
+        }
+        Ok(())
+    }
+}

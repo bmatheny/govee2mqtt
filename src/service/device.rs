@@ -1,4 +1,4 @@
-use crate::ble::NotifyHumidifierNightlightParams;
+use crate::ble::{NotifyHumidifierNightlightParams, WaterTank, H7145_FEED_SKUS};
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
 use crate::platform_api::{
@@ -40,6 +40,12 @@ pub struct Device {
     pub target_humidity_percent: Option<u8>,
     pub humidifier_work_mode: Option<u8>,
     pub humidifier_param_by_mode: HashMap<u8, u8>,
+
+    /// The night light scene number last reported by the device over
+    /// the IoT feed (or just set by us), and when
+    reported_nightlight_scene: Option<(u32, DateTime<Utc>)>,
+    /// The water tank flag last reported by the device over the IoT feed
+    water_tank_flag: Option<u8>,
 
     pub last_polled: Option<DateTime<Utc>>,
 
@@ -190,6 +196,116 @@ impl Device {
         self.humidifier_param_by_mode.insert(mode, param);
     }
 
+    pub fn set_humidifier_work_mode(&mut self, mode: u8) {
+        self.humidifier_work_mode.replace(mode);
+    }
+
+    pub fn set_humidifier_param(&mut self, mode: u8, param: u8) {
+        self.humidifier_param_by_mode.insert(mode, param);
+    }
+
+    /// Whether this device reports its state over the IoT feed in the
+    /// H7145 layout: night light scene and water tank, but no colour
+    pub fn has_h7145_feed(&self) -> bool {
+        H7145_FEED_SKUS.contains(&self.sku.as_str())
+    }
+
+    pub fn set_reported_nightlight_scene(&mut self, scene: u32) {
+        self.reported_nightlight_scene.replace((scene, Utc::now()));
+    }
+
+    pub fn set_water_tank_flag(&mut self, flag: u8) {
+        self.water_tank_flag.replace(flag);
+    }
+
+    pub fn water_tank(&self) -> Option<WaterTank> {
+        self.water_tank_flag.map(WaterTank::from_flag)
+    }
+
+    /// The starting point for applying an IoT packet to this device:
+    /// the last IoT status, or else the most recent state from
+    /// any other source.
+    pub fn iot_status_basis(&self) -> LanDeviceStatus {
+        let mut status = match self.iot_device_status.clone() {
+            Some(status) => status,
+            None => match self.device_state() {
+                Some(state) => LanDeviceStatus {
+                    on: state.on,
+                    brightness: state.brightness,
+                    color: state.color,
+                    color_temperature_kelvin: state.kelvin,
+                },
+                None => LanDeviceStatus::default(),
+            },
+        };
+
+        if self.has_h7145_feed() {
+            // The H7145 feed never carries the night light colour,
+            // so keep the colour that the Platform API reported
+            // rather than a stale (often black) copy.
+            if let Some(http) = self.compute_http_device_state() {
+                status.color = http.color;
+                status.color_temperature_kelvin = http.kelvin;
+            }
+        }
+
+        status
+    }
+
+    /// The night light scene number, from whichever of the IoT feed
+    /// and the Platform API reported it most recently
+    fn nightlight_scene_value(&self) -> Option<u32> {
+        let http = self
+            .get_state_capability_by_instance("nightlightScene")
+            .and_then(|cap| cap.state.pointer("/value"))
+            .and_then(|v| v.as_u64())
+            .zip(self.last_http_device_state_update)
+            .map(|(v, updated)| (v as u32, updated));
+
+        match (self.reported_nightlight_scene, http) {
+            (Some(iot), Some(http)) => Some(if iot.1 >= http.1 { iot.0 } else { http.0 }),
+            (Some(iot), None) => Some(iot.0),
+            (None, Some(http)) => Some(http.0),
+            (None, None) => None,
+        }
+    }
+
+    fn nightlight_scene_options(&self) -> &[crate::platform_api::EnumOption] {
+        match self
+            .get_capability_by_instance("nightlightScene")
+            .and_then(|cap| cap.parameters.as_ref())
+        {
+            Some(crate::platform_api::DeviceParameters::Enum { options }) => options,
+            _ => &[],
+        }
+    }
+
+    fn nightlight_scene_value_by_name(&self, name: &str) -> Option<u32> {
+        self.nightlight_scene_options()
+            .iter()
+            .find(|opt| opt.name.eq_ignore_ascii_case(name))
+            .and_then(|opt| opt.value.as_u64())
+            .map(|v| v as u32)
+    }
+
+    fn nightlight_scene_name_by_value(&self, value: u32) -> Option<String> {
+        self.nightlight_scene_options()
+            .iter()
+            .find(|opt| opt.value.as_u64() == Some(value as u64))
+            .map(|opt| opt.name.to_string())
+    }
+
+    /// The scene to report for this device
+    fn current_scene(&self) -> Option<String> {
+        if self.has_h7145_feed() {
+            // This device tells us its scene, so report that
+            if let Some(value) = self.nightlight_scene_value() {
+                return self.nightlight_scene_name_by_value(value);
+            }
+        }
+        self.active_scene.as_ref().map(|info| info.name.to_string())
+    }
+
     /// Update the LAN device information
     pub fn set_lan_device(&mut self, device: LanDevice) {
         self.lan_device.replace(device);
@@ -254,7 +370,7 @@ impl Device {
             brightness: status.brightness,
             color: status.color,
             kelvin: status.color_temperature_kelvin,
-            scene: self.active_scene.as_ref().map(|info| info.name.to_string()),
+            scene: self.current_scene(),
             source: "AWS IoT API",
             updated,
         })
@@ -271,7 +387,7 @@ impl Device {
             brightness: status.brightness,
             color: status.color,
             kelvin: status.color_temperature_kelvin,
-            scene: self.active_scene.as_ref().map(|info| info.name.to_string()),
+            scene: self.current_scene(),
             source: "LAN API",
             updated,
         })
@@ -341,7 +457,7 @@ impl Device {
             brightness,
             color,
             kelvin,
-            scene: self.active_scene.as_ref().map(|info| info.name.to_string()),
+            scene: self.current_scene(),
             source: "PLATFORM API",
             updated,
         })
@@ -373,6 +489,13 @@ impl Device {
                 self.active_scene.take();
             }
             Some(scene) => {
+                if self.has_h7145_feed() {
+                    if let Some(value) = self.nightlight_scene_value_by_name(scene) {
+                        // Report it right away; the device's own report
+                        // replaces it when it arrives
+                        self.set_reported_nightlight_scene(value);
+                    }
+                }
                 let (color, kelvin) = self
                     .device_state()
                     .map(|s| (s.color, s.kelvin))
@@ -387,6 +510,10 @@ impl Device {
     }
 
     pub fn clear_scene_if_color_changed(&mut self) {
+        if self.has_h7145_feed() {
+            // The device reports its scene; the colour says nothing about it
+            return;
+        }
         if let Some(info) = &self.active_scene {
             let current = self
                 .device_state()

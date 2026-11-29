@@ -1,6 +1,11 @@
-use crate::ble::{Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierMode};
+use crate::ble::{
+    Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierManualLevel,
+    NotifyHumidifierMode, NotifyHumidifierNightlightParams, NotifyHumidifierWorkMode,
+    NotifyNightlightOnOff, NotifyNightlightScene, NotifyWaterTank,
+};
 use crate::lan_api::{DeviceColor, DeviceStatus};
 use crate::platform_api::from_json;
+use crate::service::device::Device;
 use crate::service::state::StateHandle;
 use crate::undoc_api::{ms_timestamp, DeviceEntry, LoginAccountResponse, ParsedOneClick};
 use crate::UndocApiArguments;
@@ -370,6 +375,69 @@ impl Packet {
     }
 }
 
+/// Apply a packet decoded from an IoT `op.command` frame to the device
+/// and to the IoT status being built for it
+fn apply_decoded_packet(
+    device: &mut Device,
+    state: &mut DeviceStatus,
+    sku: &str,
+    decoded: GoveeBlePacket,
+) {
+    match decoded {
+        GoveeBlePacket::NotifyHumidifierNightlight(nl) => {
+            state.brightness = nl.brightness;
+            state.color = DeviceColor {
+                r: nl.r,
+                g: nl.g,
+                b: nl.b,
+            };
+            device.set_nightlight_state(nl);
+        }
+        GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode { target_humidity }) => {
+            device.set_target_humidity(target_humidity.as_percent());
+        }
+        GoveeBlePacket::NotifyHumidifierMode(NotifyHumidifierMode { mode, param }) => {
+            device.set_humidifier_work_mode_and_param(mode, param);
+        }
+        GoveeBlePacket::NotifyHumidifierWorkMode(NotifyHumidifierWorkMode { mode }) => {
+            device.set_humidifier_work_mode(mode);
+        }
+        GoveeBlePacket::NotifyHumidifierManualLevel(NotifyHumidifierManualLevel { level }) => {
+            // The frame is `aa 05 01 PP`: the parameter for work mode 1 (Manual)
+            device.set_humidifier_param(1, level);
+        }
+        GoveeBlePacket::NotifyNightlightOnOff(NotifyNightlightOnOff { on, brightness }) => {
+            state.brightness = brightness;
+            // This layout carries no colour; keep the one we have
+            device.set_nightlight_state(NotifyHumidifierNightlightParams {
+                on,
+                brightness,
+                r: state.color.r,
+                g: state.color.g,
+                b: state.color.b,
+            });
+        }
+        GoveeBlePacket::NotifyNightlightScene(NotifyNightlightScene { scene }) => {
+            device.set_reported_nightlight_scene(scene.into());
+        }
+        GoveeBlePacket::NotifyWaterTank(NotifyWaterTank { flag, .. }) => {
+            device.set_water_tank_flag(flag);
+        }
+        GoveeBlePacket::Generic(_) => {
+            // Ignore packets that we can't decode
+        }
+        GoveeBlePacket::SetHumidifierMode(_) | GoveeBlePacket::SetHumidifierNightlight(_) => {
+            // Ignore packets that are essentially echoing
+            // commands sent to the device
+        }
+        _ => {
+            // But warn about the ones we could decode and
+            // aren't handling here
+            log::warn!("Taking no action for {decoded:?} for {sku}");
+        }
+    }
+}
+
 async fn run_iot_subscriber(
     subscriptions: Receiver<Event>,
     state: StateHandle,
@@ -388,18 +456,7 @@ async fn run_iot_subscriber(
                         if let Some((sku, device_id)) = packet.sku_and_device() {
                             {
                                 let mut device = state.device_mut(sku, device_id).await;
-                                let mut state = match device.iot_device_status.clone() {
-                                    Some(state) => state,
-                                    None => match device.device_state() {
-                                        Some(state) => DeviceStatus {
-                                            on: state.on,
-                                            brightness: state.brightness,
-                                            color: state.color,
-                                            color_temperature_kelvin: state.kelvin,
-                                        },
-                                        None => DeviceStatus::default(),
-                                    },
-                                };
+                                let mut state = device.iot_status_basis();
 
                                 if let Some(v) = packet.state.brightness {
                                     state.brightness = v;
@@ -418,46 +475,7 @@ async fn run_iot_subscriber(
                                     for cmd in &op.command {
                                         let decoded = cmd.decode_for_sku(sku);
                                         log::debug!("Decoded: {decoded:?} for {sku}");
-                                        match decoded {
-                                            GoveeBlePacket::NotifyHumidifierNightlight(nl) => {
-                                                state.brightness = nl.brightness;
-                                                state.color = DeviceColor {
-                                                    r: nl.r,
-                                                    g: nl.g,
-                                                    b: nl.b,
-                                                };
-                                                device.set_nightlight_state(nl);
-                                            }
-                                            GoveeBlePacket::NotifyHumidifierAutoMode(
-                                                HumidifierAutoMode { target_humidity },
-                                            ) => {
-                                                device.set_target_humidity(
-                                                    target_humidity.as_percent(),
-                                                );
-                                            }
-                                            GoveeBlePacket::NotifyHumidifierMode(
-                                                NotifyHumidifierMode { mode, param },
-                                            ) => {
-                                                device.set_humidifier_work_mode_and_param(
-                                                    mode, param,
-                                                );
-                                            }
-                                            GoveeBlePacket::Generic(_) => {
-                                                // Ignore packets that we can't decode
-                                            }
-                                            GoveeBlePacket::SetHumidifierMode(_)
-                                            | GoveeBlePacket::SetHumidifierNightlight(_) => {
-                                                // Ignore packets that are essentially echoing
-                                                // commands sent to the device
-                                            }
-                                            _ => {
-                                                // But warn about the ones we could decode and
-                                                // aren't handling here
-                                                log::warn!(
-                                                    "Taking no action for {decoded:?} for {sku}"
-                                                );
-                                            }
-                                        }
+                                        apply_decoded_packet(&mut device, &mut state, sku, decoded);
                                     }
                                 }
 
@@ -508,4 +526,264 @@ async fn run_iot_subscriber(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::platform_api::{HttpDeviceInfo, HttpDeviceState};
+
+    // A made-up device id; not a real device
+    const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:00:11";
+
+    fn h7145_info() -> HttpDeviceInfo {
+        serde_json::from_value(serde_json::json!({
+            "sku": "H7145",
+            "device": DEVICE_ID,
+            "deviceName": "Test Humidifier",
+            "type": "devices.types.humidifier",
+            "capabilities": [
+                {
+                    "type": "devices.capabilities.color_setting",
+                    "instance": "colorRgb",
+                    "parameters": {
+                        "dataType": "INTEGER",
+                        "range": {"min": 0, "max": 16777215, "precision": 1}
+                    }
+                },
+                {
+                    "type": "devices.capabilities.mode",
+                    "instance": "nightlightScene",
+                    "parameters": {
+                        "dataType": "ENUM",
+                        "options": [
+                            {"name": "Forest", "value": 1},
+                            {"name": "Ocean", "value": 2},
+                            {"name": "Wetland", "value": 3},
+                            {"name": "Leisurely", "value": 4},
+                            {"name": "Sleep", "value": 5}
+                        ]
+                    }
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn http_state(color: u32, scene: u32) -> HttpDeviceState {
+        serde_json::from_value(serde_json::json!({
+            "sku": "H7145",
+            "device": DEVICE_ID,
+            "capabilities": [
+                {
+                    "type": "devices.capabilities.on_off",
+                    "instance": "powerSwitch",
+                    "state": {"value": 1}
+                },
+                {
+                    "type": "devices.capabilities.color_setting",
+                    "instance": "colorRgb",
+                    "state": {"value": color}
+                },
+                {
+                    "type": "devices.capabilities.mode",
+                    "instance": "nightlightScene",
+                    "state": {"value": scene}
+                },
+                {
+                    "type": "devices.capabilities.range",
+                    "instance": "humidity",
+                    "state": {"value": ""}
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn frame(hex: &str) -> Base64HexBytes {
+        let bytes: Vec<u8> = hex
+            .split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect();
+        serde_json::from_value(serde_json::json!(data_encoding::BASE64.encode(&bytes))).unwrap()
+    }
+
+    /// Mimic run_iot_subscriber applying one IoT packet to the device
+    fn apply_iot(device: &mut Device, frames: &[&str]) {
+        let mut status = device.iot_status_basis();
+        for hex in frames {
+            let decoded = frame(hex).decode_for_sku(&device.sku);
+            apply_decoded_packet(device, &mut status, &device.sku.clone(), decoded);
+        }
+        device.set_iot_device_status(status);
+    }
+
+    fn tick() {
+        // Make sure the next update has a later timestamp
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    fn h7145() -> Device {
+        let mut device = Device::new("H7145", DEVICE_ID);
+        device.set_http_device_info(h7145_info());
+        device
+    }
+
+    #[test]
+    fn h7145_scene_survives_iot_then_platform_updates() {
+        let mut device = h7145();
+        // The IoT feed is heard before the first Platform poll, so the
+        // IoT status starts out with no colour
+        apply_iot(
+            &mut device,
+            &["aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd"],
+        );
+        tick();
+        device.set_http_device_state(http_state(0xff0000, 5));
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Sleep")
+        );
+
+        tick();
+        // Set Ocean via the Platform API path
+        device.set_active_scene(Some("Ocean"));
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Ocean")
+        );
+
+        tick();
+        // IoT echo plus a multiSync with nothing we use for colour
+        apply_iot(
+            &mut device,
+            &[
+                "3a 1b 05 13 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 35",
+                "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+            ],
+        );
+        let state = device.device_state().unwrap();
+        assert_eq!(state.source, "AWS IoT API");
+        assert_eq!(state.scene.as_deref(), Some("Ocean"));
+        // The IoT feed must not blank the colour
+        assert_eq!(
+            state.color,
+            DeviceColor {
+                r: 0xff,
+                g: 0,
+                b: 0
+            }
+        );
+
+        tick();
+        // The Platform poll after control reports the real colour and scene
+        device.set_http_device_state(http_state(0xff0000, 2));
+        let state = device.device_state().unwrap();
+        assert_eq!(state.source, "PLATFORM API");
+        assert_eq!(state.scene.as_deref(), Some("Ocean"));
+    }
+
+    #[test]
+    fn h7145_scene_from_iot_frame() {
+        let mut device = h7145();
+        device.set_http_device_state(http_state(0x00ff00, 2));
+        tick();
+        // Changed in the Govee app: the device reports Sleep
+        apply_iot(
+            &mut device,
+            &["aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2"],
+        );
+        let state = device.device_state().unwrap();
+        assert_eq!(state.scene.as_deref(), Some("Sleep"));
+        assert_eq!(
+            state.color,
+            DeviceColor {
+                r: 0,
+                g: 0xff,
+                b: 0
+            }
+        );
+    }
+
+    #[test]
+    fn h7145_humidifier_frames() {
+        let mut device = h7145();
+        apply_iot(
+            &mut device,
+            &[
+                "aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
+                "aa 05 01 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a7",
+                "aa 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 fc",
+                "aa 1b 01 01 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 83",
+            ],
+        );
+        assert_eq!(device.target_humidity_percent, Some(80));
+        assert_eq!(device.humidifier_work_mode, Some(3));
+        assert_eq!(device.humidifier_param_by_mode.get(&1), Some(&9));
+        // Auto's parameter is not invented from the mode frame
+        assert_eq!(device.humidifier_param_by_mode.get(&3), None);
+        let state = device.device_state().unwrap();
+        assert_eq!(state.light_on, Some(true));
+        assert_eq!(state.brightness, 50);
+
+        apply_iot(
+            &mut device,
+            &["aa 05 03 3c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 90"],
+        );
+        assert_eq!(device.target_humidity_percent, Some(60));
+    }
+
+    #[test]
+    fn h7145_water_tank() {
+        use crate::ble::WaterTank;
+
+        let mut device = h7145();
+        assert_eq!(device.water_tank(), None);
+
+        for (hex, expect) in [
+            (
+                "aa 17 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bf",
+                WaterTank::Ok,
+            ),
+            (
+                "aa 17 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9d",
+                WaterTank::NotPlaced,
+            ),
+            (
+                "aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                WaterTank::OutOfWater,
+            ),
+        ] {
+            apply_iot(&mut device, &[hex]);
+            assert_eq!(device.water_tank(), Some(expect), "{hex}");
+        }
+    }
+
+    #[test]
+    fn other_skus_still_clear_scene_on_color_change() {
+        use crate::lan_api::DeviceStatus;
+
+        let mut device = Device::new("H6000", DEVICE_ID);
+        let red = DeviceColor { r: 255, g: 0, b: 0 };
+        let blue = DeviceColor { r: 0, g: 0, b: 255 };
+        device.set_lan_device_status(DeviceStatus {
+            on: true,
+            brightness: 100,
+            color: red,
+            color_temperature_kelvin: 0,
+        });
+        device.set_active_scene(Some("Forest"));
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Forest")
+        );
+        tick();
+        device.set_lan_device_status(DeviceStatus {
+            on: true,
+            brightness: 100,
+            color: blue,
+            color_temperature_kelvin: 0,
+        });
+        assert_eq!(device.device_state().unwrap().scene, None);
+    }
 }

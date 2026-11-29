@@ -8,6 +8,11 @@ use std::sync::Arc;
 
 static MGR: Lazy<PacketManager> = Lazy::new(PacketManager::new);
 
+/// Humidifiers whose state arrives over the AWS IoT feed in the H7145
+/// layout. Only notification codecs are registered for these, so that
+/// commands for them keep going through the Platform API.
+pub const H7145_FEED_SKUS: &[&str] = &["H7145"];
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct HexBytes(Vec<u8>);
 
@@ -192,7 +197,7 @@ impl PacketManager {
             param,
         ));
         all_codecs.push(packet!(
-            &["H7160"],
+            &["H7160", "H7145"],
             HumidifierAutoMode,
             NotifyHumidifierAutoMode,
             0xaa,
@@ -223,6 +228,64 @@ impl PacketManager {
             r,
             g,
             b,
+        ));
+        // H7145: `aa 05 00 MM` is the work mode alone; the parameter
+        // for each mode arrives in its own frame.
+        all_codecs.push(packet!(
+            H7145_FEED_SKUS,
+            NotifyHumidifierWorkMode,
+            NotifyHumidifierWorkMode,
+            0xaa,
+            0x05,
+            0x00,
+            mode,
+        ));
+        // H7145: `aa 05 01 PP` is the mist level for work mode 1 (Manual)
+        all_codecs.push(packet!(
+            H7145_FEED_SKUS,
+            NotifyHumidifierManualLevel,
+            NotifyHumidifierManualLevel,
+            0xaa,
+            0x05,
+            0x01,
+            level,
+        ));
+        // H7145: `aa 1b 01 OO BB` is the night light on/off and brightness.
+        // Unlike the H7160 layout, it carries no colour.
+        all_codecs.push(packet!(
+            H7145_FEED_SKUS,
+            NotifyNightlightOnOff,
+            NotifyNightlightOnOff,
+            0xaa,
+            0x1b,
+            0x01,
+            on,
+            brightness,
+        ));
+        // H7145: `aa 1b 05 13 00 SS` is the night light scene, numbered as
+        // in the Platform API nightlightScene options.
+        all_codecs.push(packet!(
+            H7145_FEED_SKUS,
+            NotifyNightlightScene,
+            NotifyNightlightScene,
+            0xaa,
+            0x1b,
+            0x05,
+            0x13,
+            0x00,
+            scene,
+        ));
+        // H7145: `aa 17 00 XX YY`; XX is the water tank state.
+        // YY has no known meaning.
+        all_codecs.push(packet!(
+            H7145_FEED_SKUS,
+            NotifyWaterTank,
+            NotifyWaterTank,
+            0xaa,
+            0x17,
+            0x00,
+            flag,
+            unknown,
         ));
         all_codecs.push(PacketCodec::new(
             &["Generic:Light"],
@@ -361,6 +424,66 @@ pub struct HumidifierAutoMode {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyHumidifierWorkMode {
+    pub mode: u8,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyHumidifierManualLevel {
+    pub level: u8,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyNightlightOnOff {
+    pub on: bool,
+    pub brightness: u8,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyNightlightScene {
+    pub scene: u8,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyWaterTank {
+    pub flag: u8,
+    pub unknown: u8,
+}
+
+/// The water tank state reported in the H7145 `aa 17 00 XX` frame
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaterTank {
+    Ok,
+    NotPlaced,
+    OutOfWater,
+    Unknown(u8),
+}
+
+impl WaterTank {
+    pub fn from_flag(flag: u8) -> Self {
+        match flag {
+            0x00 => Self::Ok,
+            0x01 => Self::OutOfWater,
+            0x20 => Self::NotPlaced,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Ok => "OK".to_string(),
+            Self::NotPlaced => "Tank Not Placed".to_string(),
+            Self::OutOfWater => "Out of Water".to_string(),
+            Self::Unknown(flag) => format!("Unknown 0x{flag:02X}"),
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct SetSceneCode {
     code: u16,
     scence_param: String,
@@ -434,6 +557,11 @@ pub enum GoveeBlePacket {
     SetHumidifierMode(SetHumidifierMode),
     NotifyHumidifierAutoMode(HumidifierAutoMode),
     NotifyHumidifierNightlight(NotifyHumidifierNightlightParams),
+    NotifyHumidifierWorkMode(NotifyHumidifierWorkMode),
+    NotifyHumidifierManualLevel(NotifyHumidifierManualLevel),
+    NotifyNightlightOnOff(NotifyNightlightOnOff),
+    NotifyNightlightScene(NotifyNightlightScene),
+    NotifyWaterTank(NotifyWaterTank),
 }
 
 #[derive(Debug)]
@@ -578,6 +706,137 @@ mod test {
                 brightness: 100,
             }),
         );
+    }
+
+    /// Parse a space separated hex frame, as captured from the IoT feed
+    fn frame(hex: &str) -> Vec<u8> {
+        hex.split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn h7145_frames() {
+        let cases = [
+            (
+                "aa 05 03 3c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 90",
+                GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
+                    target_humidity: TargetHumidity(0x3c),
+                }),
+            ),
+            (
+                "aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
+                GoveeBlePacket::NotifyHumidifierWorkMode(NotifyHumidifierWorkMode { mode: 3 }),
+            ),
+            (
+                "aa 05 01 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a8",
+                GoveeBlePacket::NotifyHumidifierManualLevel(NotifyHumidifierManualLevel {
+                    level: 6,
+                }),
+            ),
+            (
+                "aa 1b 01 01 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 83",
+                GoveeBlePacket::NotifyNightlightOnOff(NotifyNightlightOnOff {
+                    on: true,
+                    brightness: 50,
+                }),
+            ),
+            (
+                "aa 1b 01 00 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 82",
+                GoveeBlePacket::NotifyNightlightOnOff(NotifyNightlightOnOff {
+                    on: false,
+                    brightness: 50,
+                }),
+            ),
+            (
+                "aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2",
+                GoveeBlePacket::NotifyNightlightScene(NotifyNightlightScene { scene: 5 }),
+            ),
+            (
+                "aa 17 00 20 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9c",
+                GoveeBlePacket::NotifyWaterTank(NotifyWaterTank {
+                    flag: 0x20,
+                    unknown: 1,
+                }),
+            ),
+            (
+                "aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                GoveeBlePacket::NotifyWaterTank(NotifyWaterTank {
+                    flag: 0x01,
+                    unknown: 0,
+                }),
+            ),
+        ];
+        for (hex, expect) in cases {
+            assert_eq!(MGR.decode_for_sku("H7145", &frame(hex)), expect, "{hex}");
+        }
+
+        let target = MGR.decode_for_sku(
+            "H7145",
+            &frame("aa 05 03 48 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 e4"),
+        );
+        match target {
+            GoveeBlePacket::NotifyHumidifierAutoMode(m) => {
+                assert_eq!(m.target_humidity.as_percent(), 72)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Command echoes, the custom program and unknown frames stay generic
+        for hex in [
+            "3a 1b 05 13 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 35",
+            "3a 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 6c",
+            "aa 05 02 00 08 00 3c 00 00 05 00 3c 00 00 01 ff ff ff ff a1",
+            "aa 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 b8",
+        ] {
+            assert!(
+                matches!(
+                    MGR.decode_for_sku("H7145", &frame(hex)),
+                    GoveeBlePacket::Generic(_)
+                ),
+                "{hex}"
+            );
+        }
+    }
+
+    #[test]
+    fn h7145_codecs_do_not_reach_other_skus() {
+        // The H7160 nightlight layout is different; the H7145 frames
+        // must not decode as the H7145 packets for it
+        assert!(!matches!(
+            MGR.decode_for_sku(
+                "H7160",
+                &frame("aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2")
+            ),
+            GoveeBlePacket::NotifyNightlightScene(_)
+        ));
+        assert!(matches!(
+            MGR.decode_for_sku(
+                "H7160",
+                &frame("aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc")
+            ),
+            GoveeBlePacket::Generic(_)
+        ));
+        // No set codecs for H7145, so control stays on the Platform API
+        assert!(MGR
+            .encode_for_sku("H7145", &SetHumidifierMode { mode: 1, param: 1 })
+            .is_err());
+        assert!(MGR
+            .encode_for_sku("H7145", &SetHumidifierNightlightParams::default())
+            .is_err());
+    }
+
+    #[test]
+    fn water_tank_labels() {
+        assert_eq!(WaterTank::from_flag(0x00), WaterTank::Ok);
+        assert_eq!(WaterTank::from_flag(0x20), WaterTank::NotPlaced);
+        assert_eq!(WaterTank::from_flag(0x01), WaterTank::OutOfWater);
+        assert_eq!(WaterTank::from_flag(0x00).label(), "OK");
+        assert_eq!(WaterTank::from_flag(0x20).label(), "Tank Not Placed");
+        assert_eq!(WaterTank::from_flag(0x01).label(), "Out of Water");
+        assert_eq!(WaterTank::from_flag(0x42).label(), "Unknown 0x42");
+        assert!(WaterTank::Ok.is_ok());
+        assert!(!WaterTank::Unknown(0x42).is_ok());
     }
 
     #[test]
