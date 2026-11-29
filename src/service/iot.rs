@@ -786,4 +786,97 @@ mod test {
         });
         assert_eq!(device.device_state().unwrap().scene, None);
     }
+
+    #[test]
+    fn h7145_color_set_clears_the_scene() {
+        let mut device = h7145();
+        device.set_http_device_state(http_state(0xff0000, 5));
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Sleep")
+        );
+
+        tick();
+        // A colour set from Home Assistant (Platform API path)
+        device.set_active_scene(None);
+        assert_eq!(device.device_state().unwrap().scene, None);
+
+        tick();
+        // The Platform poll after control still reports the old scene
+        device.set_http_device_state(http_state(0x0000ff, 5));
+        assert_eq!(device.device_state().unwrap().scene, None);
+
+        tick();
+        // A different scene from the Platform API is a real change
+        device.set_http_device_state(http_state(0x0000ff, 2));
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Ocean")
+        );
+    }
+
+    #[test]
+    fn h7145_scene_reported_after_clear() {
+        let mut device = h7145();
+        device.set_http_device_state(http_state(0xff0000, 5));
+        tick();
+        device.set_active_scene(None);
+        tick();
+        // The same scene picked again in the Govee app comes back over IoT
+        apply_iot(
+            &mut device,
+            &["aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2"],
+        );
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Sleep")
+        );
+        tick();
+        device.set_http_device_state(http_state(0xff0000, 5));
+        assert_eq!(
+            device.device_state().unwrap().scene.as_deref(),
+            Some("Sleep")
+        );
+    }
+
+    #[test]
+    fn iot_status_request_cadence() {
+        let interval = *crate::commands::serve::POLL_INTERVAL;
+        let mut device = h7145();
+        let now = chrono::Utc::now();
+        assert!(device.iot_status_request_due(now));
+
+        device.set_iot_status_requested(true);
+        let now = chrono::Utc::now();
+        assert!(!device.iot_status_request_due(now));
+        assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(61)));
+        assert!(device.iot_status_request_due(now + interval + chrono::Duration::seconds(1)));
+
+        // A request that could not be sent is retried after a minute
+        device.set_iot_status_requested(false);
+        let now = chrono::Utc::now();
+        assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(30)));
+        assert!(device.iot_status_request_due(now + chrono::Duration::seconds(61)));
+
+        // Other models are not asked
+        let other = Device::new("H7160", DEVICE_ID);
+        assert!(!other.iot_status_request_due(now));
+        let light = Device::new("H6000", DEVICE_ID);
+        assert!(!light.iot_status_request_due(now));
+    }
+
+    #[test]
+    fn h7145_target_guess_replaced_by_device_value() {
+        let mut device = h7145();
+        // No value yet: Home Assistant gets the guess
+        assert_eq!(device.guess_target_humidity(40), 40);
+        apply_iot(
+            &mut device,
+            &["aa 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 fc"],
+        );
+        assert_eq!(device.target_humidity_percent, Some(80));
+        // A later guess never overwrites the device's value
+        assert_eq!(device.guess_target_humidity(40), 80);
+        assert_eq!(device.target_humidity_percent, Some(80));
+    }
 }

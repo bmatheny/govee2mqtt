@@ -52,6 +52,10 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
         }
     }
 
+    // Some devices (H7145) only tell us parts of their state over the
+    // IoT feed; ask for it on the same cadence as the poll below
+    state.request_iot_status_if_due(device).await;
+
     let poll_interval = device.preferred_poll_interval();
 
     let can_update = match &device.last_polled {

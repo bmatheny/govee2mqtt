@@ -8,6 +8,7 @@ use crate::service::iot::IotClient;
 use crate::temperature::{TemperatureScale, TemperatureValue};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
+use chrono::Utc;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -215,6 +216,37 @@ impl State {
             }
         }
         Ok(false)
+    }
+
+    /// Ask a device that wants it (see `Device::iot_status_request_due`)
+    /// for a full status over the IoT feed. The reply arrives through
+    /// the IoT subscriber in iot.rs. This is in addition to the normal
+    /// poll: the device's state is still read from the Platform API.
+    pub async fn request_iot_status_if_due(self: &Arc<Self>, device: &Device) {
+        if !device.iot_status_request_due(Utc::now()) {
+            return;
+        }
+        let Some(iot) = self.get_iot_client().await else {
+            return;
+        };
+        let Some(info) = device.undoc_device_info.as_ref() else {
+            return;
+        };
+        if !iot.is_device_compatible(&info.entry) {
+            return;
+        }
+
+        log::info!("requesting full status via IoT MQTT for {device}");
+        let sent = match iot.request_status_update(&info.entry).await {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("IoT status request for {device} failed: {err:#}");
+                false
+            }
+        };
+        self.device_mut(&device.sku, &device.id)
+            .await
+            .set_iot_status_requested(sent);
     }
 
     pub async fn poll_platform_api(self: &Arc<Self>, device: &Device) -> anyhow::Result<bool> {

@@ -201,15 +201,19 @@ impl EntityInstance for Humidifier {
             // the target humidity control in its UI.
             // Because we are setting this in the device state,
             // this latches so we only do this once.
+            // The device's own value (from the IoT feed) replaces the
+            // guess when it arrives; if it arrived since we read the
+            // device above, keep it rather than the guess.
             let guessed_value = self.humidifier.min_humidity.unwrap_or(0);
-            self.state
+            let value = self
+                .state
                 .device_mut(&device.sku, &device.id)
                 .await
-                .set_target_humidity(guessed_value);
+                .guess_target_humidity(guessed_value);
             client
                 .publish(
                     &self.humidifier.target_humidity_state_topic,
-                    guessed_value.to_string(),
+                    value.to_string(),
                 )
                 .await?;
         }

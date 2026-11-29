@@ -42,8 +42,16 @@ pub struct Device {
     pub humidifier_param_by_mode: HashMap<u8, u8>,
 
     /// The night light scene number last reported by the device over
-    /// the IoT feed (or just set by us), and when
-    reported_nightlight_scene: Option<(u32, DateTime<Utc>)>,
+    /// the IoT feed (or just set by us), and when; `None` for the
+    /// number means that we cleared the scene (a colour was set)
+    reported_nightlight_scene: Option<(Option<u32>, DateTime<Utc>)>,
+    /// The Platform API's night light scene when we cleared the scene.
+    /// The Platform API keeps reporting the last scene command after a
+    /// colour is set, so that value must not bring the scene back.
+    cleared_platform_scene: Option<u32>,
+    /// When we last asked for a full status over the IoT feed, and
+    /// whether the request was sent
+    last_iot_status_request: Option<(DateTime<Utc>, bool)>,
     /// The water tank flag last reported by the device over the IoT feed
     water_tank_flag: Option<u8>,
 
@@ -211,7 +219,41 @@ impl Device {
     }
 
     pub fn set_reported_nightlight_scene(&mut self, scene: u32) {
-        self.reported_nightlight_scene.replace((scene, Utc::now()));
+        self.reported_nightlight_scene
+            .replace((Some(scene), Utc::now()));
+        self.cleared_platform_scene.take();
+    }
+
+    /// Forget the night light scene, as a colour has been set
+    fn clear_reported_nightlight_scene(&mut self) {
+        self.cleared_platform_scene = self.platform_nightlight_scene().map(|(v, _)| v);
+        self.reported_nightlight_scene.replace((None, Utc::now()));
+    }
+
+    /// Whether this device should be asked for a full status over the
+    /// IoT feed now. Only the H7145: its Platform API state carries no
+    /// water tank and no target humidity, so without this those are
+    /// unknown until someone uses the device. Asked once per poll
+    /// interval, or a minute after a request that could not be sent.
+    pub fn iot_status_request_due(&self, now: DateTime<Utc>) -> bool {
+        if !self.has_h7145_feed() {
+            return false;
+        }
+        match self.last_iot_status_request {
+            None => true,
+            Some((last, true)) => now - last > self.preferred_poll_interval(),
+            Some((last, false)) => now - last > chrono::Duration::seconds(60),
+        }
+    }
+
+    pub fn set_iot_status_requested(&mut self, sent: bool) {
+        self.last_iot_status_request.replace((Utc::now(), sent));
+    }
+
+    /// Record a target humidity guess, unless the device has already
+    /// told us its target
+    pub fn guess_target_humidity(&mut self, percent: u8) -> u8 {
+        *self.target_humidity_percent.get_or_insert(percent)
     }
 
     pub fn set_water_tank_flag(&mut self, flag: u8) {
@@ -255,19 +297,27 @@ impl Device {
     /// The night light scene number, from whichever of the IoT feed
     /// and the Platform API reported it most recently
     fn nightlight_scene_value(&self) -> Option<u32> {
-        let http = self
-            .get_state_capability_by_instance("nightlightScene")
+        let http = self.platform_nightlight_scene();
+
+        match (self.reported_nightlight_scene, http) {
+            (Some(iot), Some(http)) if iot.1 >= http.1 => iot.0,
+            (Some((None, _)), Some(http)) if self.cleared_platform_scene == Some(http.0) => {
+                // Still the scene we cleared
+                None
+            }
+            (_, Some(http)) => Some(http.0),
+            (Some(iot), None) => iot.0,
+            (None, None) => None,
+        }
+    }
+
+    /// The Platform API's night light scene number, and when it was reported
+    fn platform_nightlight_scene(&self) -> Option<(u32, DateTime<Utc>)> {
+        self.get_state_capability_by_instance("nightlightScene")
             .and_then(|cap| cap.state.pointer("/value"))
             .and_then(|v| v.as_u64())
             .zip(self.last_http_device_state_update)
-            .map(|(v, updated)| (v as u32, updated));
-
-        match (self.reported_nightlight_scene, http) {
-            (Some(iot), Some(http)) => Some(if iot.1 >= http.1 { iot.0 } else { http.0 }),
-            (Some(iot), None) => Some(iot.0),
-            (None, Some(http)) => Some(http.0),
-            (None, None) => None,
-        }
+            .map(|(v, updated)| (v as u32, updated))
     }
 
     fn nightlight_scene_options(&self) -> &[crate::platform_api::EnumOption] {
@@ -487,6 +537,11 @@ impl Device {
         match scene {
             None => {
                 self.active_scene.take();
+                if self.has_h7145_feed() {
+                    // The device reports its scene, so the scene it last
+                    // reported would otherwise keep showing
+                    self.clear_reported_nightlight_scene();
+                }
             }
             Some(scene) => {
                 if self.has_h7145_feed() {
