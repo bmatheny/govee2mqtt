@@ -120,7 +120,7 @@ mod test {
 
         let tank = WaterTankSensor::new(&device, &state);
         let config = serde_json::to_value(tank.config()).unwrap();
-        assert_eq!(config["name"], "Water Tank");
+        assert_eq!(config["name"], "Water Tank Status");
         assert_eq!(
             config["unique_id"],
             "sensor-AABBCCDDEEFF0011-gv2mqtt-water-tank"

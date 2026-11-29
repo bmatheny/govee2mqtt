@@ -326,7 +326,9 @@ impl WaterTankSensor {
             sensor: SensorConfig {
                 base: EntityConfig {
                     availability_topic: availability_topic(),
-                    name: Some("Water Tank".to_string()),
+                    // "Status" so Home Assistant makes <device>_water_tank_status, the id
+                    // that pairs with the Water Tank Problem binary sensor.
+                    name: Some("Water Tank Status".to_string()),
                     entity_category: None,
                     origin: Origin::default(),
                     device: Device::for_device(device),
