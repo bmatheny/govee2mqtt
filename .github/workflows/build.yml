@@ -21,7 +21,7 @@ on:
       - ".dockerignore"
 
 env:
-  IMAGE: ghcr.io/wez/govee2mqtt
+  IMAGE: ghcr.io/bmatheny/govee2mqtt
 
 jobs:
   build:
@@ -124,8 +124,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          # A tag run also moves `latest`: the addon job below builds the
+          # add-on FROM :latest, so it must be this run's image, not one a
+          # separate main run may not have published yet.
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
             type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' }}
             type=ref,event=tag,enable=${{ github.ref_type == 'tag' }}
             type=ref,event=pr
