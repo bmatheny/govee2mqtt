@@ -231,7 +231,7 @@ impl Device {
     }
 
     /// Whether this device should be asked for a full status over the
-    /// IoT feed now. Only the H7145: its Platform API state carries no
+    /// IoT feed now. Only the H7145 layout: its Platform API state carries no
     /// water tank and no target humidity, so without this those are
     /// unknown until someone uses the device. Asked once per poll
     /// interval, or a minute after a request that could not be sent.
@@ -398,7 +398,7 @@ impl Device {
     }
 
     /// The target humidity in the Platform API state of a humidifier or
-    /// dehumidifier. Some models (H7145, H7151) report it as "", which
+    /// dehumidifier. Some models (H7145, H7148, H7151) report it as "", which
     /// is no value.
     fn platform_target_humidity(&self) -> Option<u8> {
         if !matches!(

@@ -531,14 +531,15 @@ async fn run_iot_subscriber(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::ble::H7145_FEED_SKUS;
     use crate::platform_api::{HttpDeviceInfo, HttpDeviceState};
 
     // A made-up device id; not a real device
     const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:00:11";
 
-    fn h7145_info() -> HttpDeviceInfo {
+    fn feed_info(sku: &str) -> HttpDeviceInfo {
         serde_json::from_value(serde_json::json!({
-            "sku": "H7145",
+            "sku": sku,
             "device": DEVICE_ID,
             "deviceName": "Test Humidifier",
             "type": "devices.types.humidifier",
@@ -570,9 +571,9 @@ mod test {
         .unwrap()
     }
 
-    fn http_state(color: u32, scene: u32) -> HttpDeviceState {
+    fn http_state(sku: &str, color: u32, scene: u32) -> HttpDeviceState {
         serde_json::from_value(serde_json::json!({
-            "sku": "H7145",
+            "sku": sku,
             "device": DEVICE_ID,
             "capabilities": [
                 {
@@ -623,139 +624,148 @@ mod test {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    fn h7145() -> Device {
-        let mut device = Device::new("H7145", DEVICE_ID);
-        device.set_http_device_info(h7145_info());
+    /// A humidifier of one of the models in the H7145 layout
+    fn feed_device(sku: &str) -> Device {
+        let mut device = Device::new(sku, DEVICE_ID);
+        device.set_http_device_info(feed_info(sku));
         device
     }
 
     #[test]
-    fn h7145_scene_survives_iot_then_platform_updates() {
-        let mut device = h7145();
-        // The IoT feed is heard before the first Platform poll, so the
-        // IoT status starts out with no colour
-        apply_iot(
-            &mut device,
-            &["aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd"],
-        );
-        tick();
-        device.set_http_device_state(http_state(0xff0000, 5));
-        assert_eq!(
-            device.device_state().unwrap().scene.as_deref(),
-            Some("Sleep")
-        );
+    fn feed_scene_survives_iot_then_platform_updates() {
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            // The IoT feed is heard before the first Platform poll, so the
+            // IoT status starts out with no colour
+            apply_iot(
+                &mut device,
+                &["aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd"],
+            );
+            tick();
+            device.set_http_device_state(http_state(sku, 0xff0000, 5));
+            assert_eq!(
+                device.device_state().unwrap().scene.as_deref(),
+                Some("Sleep")
+            );
 
-        tick();
-        // Set Ocean via the Platform API path
-        device.set_active_scene(Some("Ocean"));
-        assert_eq!(
-            device.device_state().unwrap().scene.as_deref(),
-            Some("Ocean")
-        );
+            tick();
+            // Set Ocean via the Platform API path
+            device.set_active_scene(Some("Ocean"));
+            assert_eq!(
+                device.device_state().unwrap().scene.as_deref(),
+                Some("Ocean")
+            );
 
-        tick();
-        // IoT echo plus a multiSync with nothing we use for colour
-        apply_iot(
-            &mut device,
-            &[
-                "3a 1b 05 13 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 35",
-                "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
-            ],
-        );
-        let state = device.device_state().unwrap();
-        assert_eq!(state.source, "AWS IoT API");
-        assert_eq!(state.scene.as_deref(), Some("Ocean"));
-        // The IoT feed must not blank the colour
-        assert_eq!(
-            state.color,
-            DeviceColor {
-                r: 0xff,
-                g: 0,
-                b: 0
+            tick();
+            // IoT echo plus a multiSync with nothing we use for colour
+            apply_iot(
+                &mut device,
+                &[
+                    "3a 1b 05 13 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 35",
+                    "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                ],
+            );
+            let state = device.device_state().unwrap();
+            assert_eq!(state.source, "AWS IoT API");
+            assert_eq!(state.scene.as_deref(), Some("Ocean"));
+            // The IoT feed must not blank the colour
+            assert_eq!(
+                state.color,
+                DeviceColor {
+                    r: 0xff,
+                    g: 0,
+                    b: 0
+                }
+            );
+
+            tick();
+            // The Platform poll after control reports the real colour and scene
+            device.set_http_device_state(http_state(sku, 0xff0000, 2));
+            let state = device.device_state().unwrap();
+            assert_eq!(state.source, "PLATFORM API");
+            assert_eq!(state.scene.as_deref(), Some("Ocean"));
+        }
+    }
+
+    #[test]
+    fn feed_scene_from_iot_frame() {
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            device.set_http_device_state(http_state(sku, 0x00ff00, 2));
+            tick();
+            // Changed in the Govee app: the device reports Sleep
+            apply_iot(
+                &mut device,
+                &["aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2"],
+            );
+            let state = device.device_state().unwrap();
+            assert_eq!(state.scene.as_deref(), Some("Sleep"));
+            assert_eq!(
+                state.color,
+                DeviceColor {
+                    r: 0,
+                    g: 0xff,
+                    b: 0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn feed_humidifier_frames() {
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            apply_iot(
+                &mut device,
+                &[
+                    "aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
+                    "aa 05 01 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a7",
+                    "aa 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 fc",
+                    "aa 1b 01 01 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 83",
+                ],
+            );
+            assert_eq!(device.target_humidity_percent, Some(80));
+            assert_eq!(device.humidifier_work_mode, Some(3));
+            assert_eq!(device.humidifier_param_by_mode.get(&1), Some(&9));
+            // Auto's parameter is not invented from the mode frame
+            assert_eq!(device.humidifier_param_by_mode.get(&3), None);
+            let state = device.device_state().unwrap();
+            assert_eq!(state.light_on, Some(true));
+            assert_eq!(state.brightness, 50);
+
+            apply_iot(
+                &mut device,
+                &["aa 05 03 3c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 90"],
+            );
+            assert_eq!(device.target_humidity_percent, Some(60));
+        }
+    }
+
+    #[test]
+    fn feed_water_tank() {
+        for sku in H7145_FEED_SKUS {
+            use crate::ble::WaterTank;
+
+            let mut device = feed_device(sku);
+            assert_eq!(device.water_tank(), None);
+
+            for (hex, expect) in [
+                (
+                    "aa 17 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bf",
+                    WaterTank::Ok,
+                ),
+                (
+                    "aa 17 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9d",
+                    WaterTank::NotPlaced,
+                ),
+                (
+                    "aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                    WaterTank::OutOfWater,
+                ),
+            ] {
+                apply_iot(&mut device, &[hex]);
+                assert_eq!(device.water_tank(), Some(expect), "{hex}");
             }
-        );
-
-        tick();
-        // The Platform poll after control reports the real colour and scene
-        device.set_http_device_state(http_state(0xff0000, 2));
-        let state = device.device_state().unwrap();
-        assert_eq!(state.source, "PLATFORM API");
-        assert_eq!(state.scene.as_deref(), Some("Ocean"));
-    }
-
-    #[test]
-    fn h7145_scene_from_iot_frame() {
-        let mut device = h7145();
-        device.set_http_device_state(http_state(0x00ff00, 2));
-        tick();
-        // Changed in the Govee app: the device reports Sleep
-        apply_iot(
-            &mut device,
-            &["aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2"],
-        );
-        let state = device.device_state().unwrap();
-        assert_eq!(state.scene.as_deref(), Some("Sleep"));
-        assert_eq!(
-            state.color,
-            DeviceColor {
-                r: 0,
-                g: 0xff,
-                b: 0
-            }
-        );
-    }
-
-    #[test]
-    fn h7145_humidifier_frames() {
-        let mut device = h7145();
-        apply_iot(
-            &mut device,
-            &[
-                "aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
-                "aa 05 01 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a7",
-                "aa 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 fc",
-                "aa 1b 01 01 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 83",
-            ],
-        );
-        assert_eq!(device.target_humidity_percent, Some(80));
-        assert_eq!(device.humidifier_work_mode, Some(3));
-        assert_eq!(device.humidifier_param_by_mode.get(&1), Some(&9));
-        // Auto's parameter is not invented from the mode frame
-        assert_eq!(device.humidifier_param_by_mode.get(&3), None);
-        let state = device.device_state().unwrap();
-        assert_eq!(state.light_on, Some(true));
-        assert_eq!(state.brightness, 50);
-
-        apply_iot(
-            &mut device,
-            &["aa 05 03 3c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 90"],
-        );
-        assert_eq!(device.target_humidity_percent, Some(60));
-    }
-
-    #[test]
-    fn h7145_water_tank() {
-        use crate::ble::WaterTank;
-
-        let mut device = h7145();
-        assert_eq!(device.water_tank(), None);
-
-        for (hex, expect) in [
-            (
-                "aa 17 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bf",
-                WaterTank::Ok,
-            ),
-            (
-                "aa 17 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9d",
-                WaterTank::NotPlaced,
-            ),
-            (
-                "aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
-                WaterTank::OutOfWater,
-            ),
-        ] {
-            apply_iot(&mut device, &[hex]);
-            assert_eq!(device.water_tank(), Some(expect), "{hex}");
         }
     }
 
@@ -788,77 +798,84 @@ mod test {
     }
 
     #[test]
-    fn h7145_color_set_clears_the_scene() {
-        let mut device = h7145();
-        device.set_http_device_state(http_state(0xff0000, 5));
-        assert_eq!(
-            device.device_state().unwrap().scene.as_deref(),
-            Some("Sleep")
-        );
+    fn feed_color_set_clears_the_scene() {
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            device.set_http_device_state(http_state(sku, 0xff0000, 5));
+            assert_eq!(
+                device.device_state().unwrap().scene.as_deref(),
+                Some("Sleep")
+            );
 
-        tick();
-        // A colour set from Home Assistant (Platform API path)
-        device.set_active_scene(None);
-        assert_eq!(device.device_state().unwrap().scene, None);
+            tick();
+            // A colour set from Home Assistant (Platform API path)
+            device.set_active_scene(None);
+            assert_eq!(device.device_state().unwrap().scene, None);
 
-        tick();
-        // The Platform poll after control still reports the old scene
-        device.set_http_device_state(http_state(0x0000ff, 5));
-        assert_eq!(device.device_state().unwrap().scene, None);
+            tick();
+            // The Platform poll after control still reports the old scene
+            device.set_http_device_state(http_state(sku, 0x0000ff, 5));
+            assert_eq!(device.device_state().unwrap().scene, None);
 
-        tick();
-        // A different scene from the Platform API is a real change
-        device.set_http_device_state(http_state(0x0000ff, 2));
-        assert_eq!(
-            device.device_state().unwrap().scene.as_deref(),
-            Some("Ocean")
-        );
+            tick();
+            // A different scene from the Platform API is a real change
+            device.set_http_device_state(http_state(sku, 0x0000ff, 2));
+            assert_eq!(
+                device.device_state().unwrap().scene.as_deref(),
+                Some("Ocean")
+            );
+        }
     }
 
     #[test]
-    fn h7145_scene_reported_after_clear() {
-        let mut device = h7145();
-        device.set_http_device_state(http_state(0xff0000, 5));
-        tick();
-        device.set_active_scene(None);
-        tick();
-        // The same scene picked again in the Govee app comes back over IoT
-        apply_iot(
-            &mut device,
-            &["aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2"],
-        );
-        assert_eq!(
-            device.device_state().unwrap().scene.as_deref(),
-            Some("Sleep")
-        );
-        tick();
-        device.set_http_device_state(http_state(0xff0000, 5));
-        assert_eq!(
-            device.device_state().unwrap().scene.as_deref(),
-            Some("Sleep")
-        );
+    fn feed_scene_reported_after_clear() {
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            device.set_http_device_state(http_state(sku, 0xff0000, 5));
+            tick();
+            device.set_active_scene(None);
+            tick();
+            // The same scene picked again in the Govee app comes back over IoT
+            apply_iot(
+                &mut device,
+                &["aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2"],
+            );
+            assert_eq!(
+                device.device_state().unwrap().scene.as_deref(),
+                Some("Sleep")
+            );
+            tick();
+            device.set_http_device_state(http_state(sku, 0xff0000, 5));
+            assert_eq!(
+                device.device_state().unwrap().scene.as_deref(),
+                Some("Sleep")
+            );
+        }
     }
 
     #[test]
     fn iot_status_request_cadence() {
         let interval = *crate::commands::serve::POLL_INTERVAL;
-        let mut device = h7145();
-        let now = chrono::Utc::now();
-        assert!(device.iot_status_request_due(now));
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            let now = chrono::Utc::now();
+            assert!(device.iot_status_request_due(now));
 
-        device.set_iot_status_requested(true);
-        let now = chrono::Utc::now();
-        assert!(!device.iot_status_request_due(now));
-        assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(61)));
-        assert!(device.iot_status_request_due(now + interval + chrono::Duration::seconds(1)));
+            device.set_iot_status_requested(true);
+            let now = chrono::Utc::now();
+            assert!(!device.iot_status_request_due(now));
+            assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(61)));
+            assert!(device.iot_status_request_due(now + interval + chrono::Duration::seconds(1)));
 
-        // A request that could not be sent is retried after a minute
-        device.set_iot_status_requested(false);
-        let now = chrono::Utc::now();
-        assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(30)));
-        assert!(device.iot_status_request_due(now + chrono::Duration::seconds(61)));
+            // A request that could not be sent is retried after a minute
+            device.set_iot_status_requested(false);
+            let now = chrono::Utc::now();
+            assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(30)));
+            assert!(device.iot_status_request_due(now + chrono::Duration::seconds(61)));
+        }
 
         // Other models are not asked
+        let now = chrono::Utc::now();
         let other = Device::new("H7160", DEVICE_ID);
         assert!(!other.iot_status_request_due(now));
         let light = Device::new("H6000", DEVICE_ID);
@@ -866,17 +883,19 @@ mod test {
     }
 
     #[test]
-    fn h7145_target_guess_replaced_by_device_value() {
-        let mut device = h7145();
-        // No value yet: Home Assistant gets the guess
-        assert_eq!(device.guess_target_humidity(40), 40);
-        apply_iot(
-            &mut device,
-            &["aa 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 fc"],
-        );
-        assert_eq!(device.target_humidity_percent, Some(80));
-        // A later guess never overwrites the device's value
-        assert_eq!(device.guess_target_humidity(40), 80);
-        assert_eq!(device.target_humidity_percent, Some(80));
+    fn feed_target_guess_replaced_by_device_value() {
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            // No value yet: Home Assistant gets the guess
+            assert_eq!(device.guess_target_humidity(40), 40);
+            apply_iot(
+                &mut device,
+                &["aa 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 fc"],
+            );
+            assert_eq!(device.target_humidity_percent, Some(80));
+            // A later guess never overwrites the device's value
+            assert_eq!(device.guess_target_humidity(40), 80);
+            assert_eq!(device.target_humidity_percent, Some(80));
+        }
     }
 }

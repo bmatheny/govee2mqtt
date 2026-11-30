@@ -11,7 +11,11 @@ static MGR: Lazy<PacketManager> = Lazy::new(PacketManager::new);
 /// Humidifiers whose state arrives over the AWS IoT feed in the H7145
 /// layout. Only notification codecs are registered for these, so that
 /// commands for them keep going through the Platform API.
-pub const H7145_FEED_SKUS: &[&str] = &["H7145"];
+pub const H7145_FEED_SKUS: &[&str] = &["H7145", "H7148"];
+
+/// Humidifiers that report their Auto target humidity as `aa 05 03 TT`:
+/// the H7160 and every model in [`H7145_FEED_SKUS`]
+const AUTO_TARGET_SKUS: &[&str] = &["H7160", "H7145", "H7148"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct HexBytes(Vec<u8>);
@@ -197,7 +201,7 @@ impl PacketManager {
             param,
         ));
         all_codecs.push(packet!(
-            &["H7160", "H7145"],
+            AUTO_TARGET_SKUS,
             HumidifierAutoMode,
             NotifyHumidifierAutoMode,
             0xaa,
@@ -767,31 +771,103 @@ mod test {
                 }),
             ),
         ];
-        for (hex, expect) in cases {
-            assert_eq!(MGR.decode_for_sku("H7145", &frame(hex)), expect, "{hex}");
-        }
-
-        let target = MGR.decode_for_sku(
-            "H7145",
-            &frame("aa 05 03 48 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 e4"),
-        );
-        match target {
-            GoveeBlePacket::NotifyHumidifierAutoMode(m) => {
-                assert_eq!(m.target_humidity.as_percent(), 72)
+        for sku in H7145_FEED_SKUS {
+            for (hex, expect) in &cases {
+                assert_eq!(&MGR.decode_for_sku(sku, &frame(hex)), expect, "{sku} {hex}");
             }
-            other => panic!("unexpected {other:?}"),
-        }
 
-        // Command echoes, the custom program and unknown frames stay generic
+            let target = MGR.decode_for_sku(
+                sku,
+                &frame("aa 05 03 48 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 e4"),
+            );
+            match target {
+                GoveeBlePacket::NotifyHumidifierAutoMode(m) => {
+                    assert_eq!(m.target_humidity.as_percent(), 72, "{sku}")
+                }
+                other => panic!("{sku}: unexpected {other:?}"),
+            }
+
+            // Command echoes, the custom program and unknown frames stay generic
+            for hex in [
+                "3a 1b 05 13 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 35",
+                "3a 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 6c",
+                "aa 05 02 00 08 00 3c 00 00 05 00 3c 00 00 01 ff ff ff ff a1",
+                "aa 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 b8",
+            ] {
+                assert!(
+                    matches!(
+                        MGR.decode_for_sku(sku, &frame(hex)),
+                        GoveeBlePacket::Generic(_)
+                    ),
+                    "{sku} {hex}"
+                );
+            }
+        }
+    }
+
+    /// The kinds of frame an H7148 sent on 2026-11-30, written out by hand
+    /// with made-up payloads where they carry nothing we decode: target 50
+    /// in Auto, the Sleep scene, night light on, tank OK and pulled. Its
+    /// extra frames (`ac 00`, `aa 26`, `aa 27`, `aa 08`) stay generic.
+    #[test]
+    fn h7148_status_packet() {
+        let cases = [
+            (
+                "aa 05 03 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9e",
+                GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
+                    target_humidity: TargetHumidity(0x32),
+                }),
+            ),
+            (
+                "aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
+                GoveeBlePacket::NotifyHumidifierWorkMode(NotifyHumidifierWorkMode { mode: 3 }),
+            ),
+            (
+                "aa 05 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 af",
+                GoveeBlePacket::NotifyHumidifierManualLevel(NotifyHumidifierManualLevel {
+                    level: 1,
+                }),
+            ),
+            (
+                "aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2",
+                GoveeBlePacket::NotifyNightlightScene(NotifyNightlightScene { scene: 5 }),
+            ),
+            (
+                "aa 1b 01 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 b0",
+                GoveeBlePacket::NotifyNightlightOnOff(NotifyNightlightOnOff {
+                    on: true,
+                    brightness: 1,
+                }),
+            ),
+            (
+                "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                GoveeBlePacket::NotifyWaterTank(NotifyWaterTank {
+                    flag: 0x00,
+                    unknown: 0,
+                }),
+            ),
+            (
+                "aa 17 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9d",
+                GoveeBlePacket::NotifyWaterTank(NotifyWaterTank {
+                    flag: 0x20,
+                    unknown: 0,
+                }),
+            ),
+        ];
+        for (hex, expect) in cases {
+            assert_eq!(MGR.decode_for_sku("H7148", &frame(hex)), expect, "{hex}");
+        }
         for hex in [
-            "3a 1b 05 13 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 35",
-            "3a 05 03 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 6c",
-            "aa 05 02 00 08 00 3c 00 00 05 00 3c 00 00 01 ff ff ff ff a1",
-            "aa 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 b8",
+            "3a 05 03 37 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0b",
+            "3a 1b 05 13 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 36",
+            "ac 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
+            "aa 26 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 8c",
+            "aa 27 01 48 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f4",
+            "aa 08 01 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a2",
         ] {
             assert!(
                 matches!(
-                    MGR.decode_for_sku("H7145", &frame(hex)),
+                    MGR.decode_for_sku("H7148", &frame(hex)),
                     GoveeBlePacket::Generic(_)
                 ),
                 "{hex}"
@@ -817,13 +893,16 @@ mod test {
             ),
             GoveeBlePacket::Generic(_)
         ));
-        // No set codecs for H7145, so control stays on the Platform API
-        assert!(MGR
-            .encode_for_sku("H7145", &SetHumidifierMode { mode: 1, param: 1 })
-            .is_err());
-        assert!(MGR
-            .encode_for_sku("H7145", &SetHumidifierNightlightParams::default())
-            .is_err());
+        // No set codecs for the H7145 layout, so control stays on the
+        // Platform API
+        for sku in H7145_FEED_SKUS {
+            assert!(MGR
+                .encode_for_sku(sku, &SetHumidifierMode { mode: 1, param: 1 })
+                .is_err());
+            assert!(MGR
+                .encode_for_sku(sku, &SetHumidifierNightlightParams::default())
+                .is_err());
+        }
     }
 
     #[test]
