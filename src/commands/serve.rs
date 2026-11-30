@@ -52,7 +52,7 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
         }
     }
 
-    // Some devices (H7145, H7148) only tell us parts of their state over the
+    // Some devices (H7145, H7148, H7151, H7152) only tell us parts of their state over the
     // IoT feed; ask for it on the same cadence as the poll below
     state.request_iot_status_if_due(device).await;
 

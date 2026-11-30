@@ -17,6 +17,11 @@ pub const H7145_FEED_SKUS: &[&str] = &["H7145", "H7148"];
 /// the H7160 and every model in [`H7145_FEED_SKUS`]
 const AUTO_TARGET_SKUS: &[&str] = &["H7160", "H7145", "H7148"];
 
+/// Dehumidifiers that report their water bucket in the `aa 17` frame
+/// over the AWS IoT feed. Only a notification codec is registered for
+/// these, so commands for them keep going through the Platform API.
+pub const WATER_BUCKET_SKUS: &[&str] = &["H7151", "H7152"];
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct HexBytes(Vec<u8>);
 
@@ -291,6 +296,15 @@ impl PacketManager {
             flag,
             unknown,
         ));
+        // H7151/H7152: `aa 17 .. .. .. BB`; BB (the 6th byte) is the water
+        // bucket state. The other bytes change on their own (the H7152
+        // sets the 4th byte while idling in Auto, the H7151 toggles the
+        // 7th), so they are not checked.
+        all_codecs.push(PacketCodec::new(
+            WATER_BUCKET_SKUS,
+            NotifyWaterBucket::encode,
+            NotifyWaterBucket::decode,
+        ));
         all_codecs.push(PacketCodec::new(
             &["Generic:Light"],
             SetSceneCode::encode,
@@ -488,6 +502,53 @@ impl WaterTank {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyWaterBucket {
+    pub flag: u8,
+}
+
+impl NotifyWaterBucket {
+    fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("NotifyWaterBucket is only ever received");
+    }
+
+    fn decode(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        anyhow::ensure!(data.len() == 20, "expected a 20 byte frame");
+        anyhow::ensure!(data[0] == 0xaa && data[1] == 0x17, "not an aa 17 frame");
+        Ok(GoveeBlePacket::NotifyWaterBucket(Self { flag: data[5] }))
+    }
+}
+
+/// The water bucket state reported in the H7151/H7152 `aa 17` frame
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaterBucket {
+    Ok,
+    NotPlaced,
+    Unknown(u8),
+}
+
+impl WaterBucket {
+    pub fn from_flag(flag: u8) -> Self {
+        match flag {
+            0x00 => Self::Ok,
+            0x01 => Self::NotPlaced,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Ok => "OK".to_string(),
+            Self::NotPlaced => "Bucket Not Placed".to_string(),
+            Self::Unknown(flag) => format!("Unknown 0x{flag:02X}"),
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct SetSceneCode {
     code: u16,
     scence_param: String,
@@ -566,6 +627,7 @@ pub enum GoveeBlePacket {
     NotifyNightlightOnOff(NotifyNightlightOnOff),
     NotifyNightlightScene(NotifyNightlightScene),
     NotifyWaterTank(NotifyWaterTank),
+    NotifyWaterBucket(NotifyWaterBucket),
 }
 
 #[derive(Debug)]
@@ -916,6 +978,109 @@ mod test {
         assert_eq!(WaterTank::from_flag(0x42).label(), "Unknown 0x42");
         assert!(WaterTank::Ok.is_ok());
         assert!(!WaterTank::Unknown(0x42).is_ok());
+    }
+
+    /// Frames as an H7152 and an H7151 sent them, with made-up checksums
+    /// worked out for these bytes. Only the 6th byte is the bucket.
+    #[test]
+    fn water_bucket_frames() {
+        let bucket = |flag| GoveeBlePacket::NotifyWaterBucket(NotifyWaterBucket { flag });
+        let cases = [
+            // H7152: normal
+            (
+                "H7152",
+                "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                bucket(0x00),
+            ),
+            // H7152: bucket pulled
+            (
+                "H7152",
+                "aa 17 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                bucket(0x01),
+            ),
+            // H7152: idling in Auto with humidity rising; not the bucket
+            (
+                "H7152",
+                "aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                bucket(0x00),
+            ),
+            // H7151: the 3rd byte is always 01, the 7th toggles
+            (
+                "H7151",
+                "aa 17 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                bucket(0x00),
+            ),
+            (
+                "H7151",
+                "aa 17 01 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                bucket(0x00),
+            ),
+            (
+                "H7151",
+                "aa 17 01 00 01 00 01 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                bucket(0x00),
+            ),
+        ];
+        for (sku, hex, expect) in cases {
+            let data = frame(hex);
+            assert_eq!(
+                data[..19].iter().fold(0u8, |a, b| a ^ b),
+                data[19],
+                "checksum {hex}"
+            );
+            assert_eq!(MGR.decode_for_sku(sku, &data), expect, "{sku} {hex}");
+        }
+
+        // Other frames from these models stay generic
+        for sku in WATER_BUCKET_SKUS {
+            for hex in [
+                "aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac",
+                "3a 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2d",
+                "aa 17 00 00 00",
+            ] {
+                assert!(
+                    matches!(
+                        MGR.decode_for_sku(sku, &frame(hex)),
+                        GoveeBlePacket::Generic(_)
+                    ),
+                    "{sku} {hex}"
+                );
+            }
+            // No set codec, so control stays on the Platform API
+            assert!(MGR
+                .encode_for_sku(sku, &NotifyWaterBucket::default())
+                .is_err());
+        }
+
+        // The humidifiers keep their water tank decoding
+        for sku in H7145_FEED_SKUS {
+            assert!(matches!(
+                MGR.decode_for_sku(
+                    sku,
+                    &frame("aa 17 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 bc")
+                ),
+                GoveeBlePacket::Generic(_)
+            ));
+            assert!(matches!(
+                MGR.decode_for_sku(
+                    sku,
+                    &frame("aa 17 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9d")
+                ),
+                GoveeBlePacket::NotifyWaterTank(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn water_bucket_labels() {
+        assert_eq!(WaterBucket::from_flag(0x00), WaterBucket::Ok);
+        assert_eq!(WaterBucket::from_flag(0x01), WaterBucket::NotPlaced);
+        assert_eq!(WaterBucket::from_flag(0x00).label(), "OK");
+        assert_eq!(WaterBucket::from_flag(0x01).label(), "Bucket Not Placed");
+        assert_eq!(WaterBucket::from_flag(0x42).label(), "Unknown 0x42");
+        assert!(WaterBucket::Ok.is_ok());
+        assert!(!WaterBucket::NotPlaced.is_ok());
+        assert!(!WaterBucket::Unknown(0x42).is_ok());
     }
 
     #[test]

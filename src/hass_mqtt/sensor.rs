@@ -371,3 +371,68 @@ impl EntityInstance for WaterTankSensor {
         Ok(())
     }
 }
+
+/// The water bucket state reported over the IoT feed by the H7151/H7152
+/// dehumidifiers: "OK", "Bucket Not Placed" or "Unknown 0xNN"
+pub struct WaterBucketSensor {
+    sensor: SensorConfig,
+    device_id: String,
+    state: StateHandle,
+}
+
+impl WaterBucketSensor {
+    pub fn new(device: &ServiceDevice, state: &StateHandle) -> Self {
+        let unique_id = format!(
+            "sensor-{id}-gv2mqtt-water-bucket",
+            id = topic_safe_id(device)
+        );
+
+        Self {
+            sensor: SensorConfig {
+                base: EntityConfig {
+                    availability_topic: availability_topic(),
+                    // "Status" so Home Assistant makes <device>_water_bucket_status, the id
+                    // that pairs with the Water Bucket Problem binary sensor.
+                    name: Some("Water Bucket Status".to_string()),
+                    entity_category: None,
+                    origin: Origin::default(),
+                    device: Device::for_device(device),
+                    unique_id: unique_id.clone(),
+                    device_class: None,
+                    icon: Some("mdi:bucket-outline".to_string()),
+                },
+                state_topic: format!("gv2mqtt/sensor/{unique_id}/state"),
+                state_class: None,
+                unit_of_measurement: None,
+                json_attributes_topic: None,
+            },
+            device_id: device.id.to_string(),
+            state: state.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn config(&self) -> &SensorConfig {
+        &self.sensor
+    }
+}
+
+#[async_trait]
+impl EntityInstance for WaterBucketSensor {
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        self.sensor.publish(state, client).await
+    }
+
+    async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
+        let device = self
+            .state
+            .device_by_id(&self.device_id)
+            .await
+            .expect("device to exist");
+
+        if let Some(bucket) = device.water_bucket() {
+            self.sensor.notify_state(client, &bucket.label()).await?;
+        }
+        Ok(())
+    }
+}

@@ -1,4 +1,6 @@
-use crate::ble::{NotifyHumidifierNightlightParams, WaterTank, H7145_FEED_SKUS};
+use crate::ble::{
+    NotifyHumidifierNightlightParams, WaterBucket, WaterTank, H7145_FEED_SKUS, WATER_BUCKET_SKUS,
+};
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
 use crate::platform_api::{
@@ -54,6 +56,8 @@ pub struct Device {
     last_iot_status_request: Option<(DateTime<Utc>, bool)>,
     /// The water tank flag last reported by the device over the IoT feed
     water_tank_flag: Option<u8>,
+    /// The water bucket flag last reported by the device over the IoT feed
+    water_bucket_flag: Option<u8>,
 
     pub last_polled: Option<DateTime<Utc>>,
 
@@ -218,6 +222,11 @@ impl Device {
         H7145_FEED_SKUS.contains(&self.sku.as_str())
     }
 
+    /// Whether this device reports its water bucket over the IoT feed
+    pub fn has_water_bucket_feed(&self) -> bool {
+        WATER_BUCKET_SKUS.contains(&self.sku.as_str())
+    }
+
     pub fn set_reported_nightlight_scene(&mut self, scene: u32) {
         self.reported_nightlight_scene
             .replace((Some(scene), Utc::now()));
@@ -231,12 +240,14 @@ impl Device {
     }
 
     /// Whether this device should be asked for a full status over the
-    /// IoT feed now. Only the H7145 layout: its Platform API state carries no
-    /// water tank and no target humidity, so without this those are
-    /// unknown until someone uses the device. Asked once per poll
-    /// interval, or a minute after a request that could not be sent.
+    /// IoT feed now. Only the H7145 layout and the water bucket
+    /// dehumidifiers: their Platform API state carries no water tank or
+    /// bucket (and for the H7145 layout no target humidity), so without
+    /// this those are unknown until the device next reports on its own.
+    /// Asked once per poll interval, or a minute after a request that
+    /// could not be sent.
     pub fn iot_status_request_due(&self, now: DateTime<Utc>) -> bool {
-        if !self.has_h7145_feed() {
+        if !self.has_h7145_feed() && !self.has_water_bucket_feed() {
             return false;
         }
         match self.last_iot_status_request {
@@ -262,6 +273,14 @@ impl Device {
 
     pub fn water_tank(&self) -> Option<WaterTank> {
         self.water_tank_flag.map(WaterTank::from_flag)
+    }
+
+    pub fn set_water_bucket_flag(&mut self, flag: u8) {
+        self.water_bucket_flag.replace(flag);
+    }
+
+    pub fn water_bucket(&self) -> Option<WaterBucket> {
+        self.water_bucket_flag.map(WaterBucket::from_flag)
     }
 
     /// The starting point for applying an IoT packet to this device:

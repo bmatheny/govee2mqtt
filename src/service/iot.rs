@@ -1,7 +1,7 @@
 use crate::ble::{
     Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierManualLevel,
     NotifyHumidifierMode, NotifyHumidifierNightlightParams, NotifyHumidifierWorkMode,
-    NotifyNightlightOnOff, NotifyNightlightScene, NotifyWaterTank,
+    NotifyNightlightOnOff, NotifyNightlightScene, NotifyWaterBucket, NotifyWaterTank,
 };
 use crate::lan_api::{DeviceColor, DeviceStatus};
 use crate::platform_api::from_json;
@@ -423,6 +423,9 @@ fn apply_decoded_packet(
         GoveeBlePacket::NotifyWaterTank(NotifyWaterTank { flag, .. }) => {
             device.set_water_tank_flag(flag);
         }
+        GoveeBlePacket::NotifyWaterBucket(NotifyWaterBucket { flag }) => {
+            device.set_water_bucket_flag(flag);
+        }
         GoveeBlePacket::Generic(_) => {
             // Ignore packets that we can't decode
         }
@@ -770,6 +773,66 @@ mod test {
     }
 
     #[test]
+    fn feed_water_bucket() {
+        use crate::ble::WaterBucket;
+
+        for sku in crate::ble::WATER_BUCKET_SKUS {
+            let mut device = Device::new(*sku, DEVICE_ID);
+            assert_eq!(device.water_bucket(), None);
+
+            // Frames that are not `aa 17` leave it unknown
+            apply_iot(
+                &mut device,
+                &["aa 05 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ac"],
+            );
+            assert_eq!(device.water_bucket(), None);
+
+            for (hex, expect) in [
+                (
+                    "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                    WaterBucket::Ok,
+                ),
+                (
+                    "aa 17 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                    WaterBucket::NotPlaced,
+                ),
+                (
+                    "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                    WaterBucket::Ok,
+                ),
+                // The H7152 idle flag and the H7151 toggling byte are not alarms
+                (
+                    "aa 17 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                    WaterBucket::Ok,
+                ),
+                (
+                    "aa 17 01 00 01 00 01 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                    WaterBucket::Ok,
+                ),
+                (
+                    "aa 17 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 00 00 ba",
+                    WaterBucket::Unknown(0x07),
+                ),
+            ] {
+                apply_iot(&mut device, &[hex]);
+                assert_eq!(device.water_bucket(), Some(expect), "{sku} {hex}");
+            }
+            // Dehumidifiers have no water tank
+            assert_eq!(device.water_tank(), None);
+        }
+
+        // Other models never get a bucket
+        for sku in H7145_FEED_SKUS {
+            let mut device = feed_device(sku);
+            apply_iot(
+                &mut device,
+                &["aa 17 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 bc"],
+            );
+            assert_eq!(device.water_bucket(), None);
+        }
+    }
+
+    #[test]
     fn other_skus_still_clear_scene_on_color_change() {
         use crate::lan_api::DeviceStatus;
 
@@ -872,6 +935,17 @@ mod test {
             let now = chrono::Utc::now();
             assert!(!device.iot_status_request_due(now + chrono::Duration::seconds(30)));
             assert!(device.iot_status_request_due(now + chrono::Duration::seconds(61)));
+        }
+
+        // The water bucket dehumidifiers are asked on the same cadence
+        for sku in crate::ble::WATER_BUCKET_SKUS {
+            let mut device = Device::new(*sku, DEVICE_ID);
+            let now = chrono::Utc::now();
+            assert!(device.iot_status_request_due(now), "{sku}");
+            device.set_iot_status_requested(true);
+            let now = chrono::Utc::now();
+            assert!(!device.iot_status_request_due(now), "{sku}");
+            assert!(device.iot_status_request_due(now + interval + chrono::Duration::seconds(1)));
         }
 
         // Other models are not asked

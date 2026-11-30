@@ -1,5 +1,5 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
-use crate::hass_mqtt::binary_sensor::WaterTankProblem;
+use crate::hass_mqtt::binary_sensor::{WaterBucketProblem, WaterTankProblem};
 use crate::hass_mqtt::button::ButtonConfig;
 use crate::hass_mqtt::climate::TargetTemperatureEntity;
 use crate::hass_mqtt::humidifier::Humidifier;
@@ -9,7 +9,8 @@ use crate::hass_mqtt::number::WorkModeNumber;
 use crate::hass_mqtt::scene::SceneConfig;
 use crate::hass_mqtt::select::{SceneModeSelect, WorkModeSelect};
 use crate::hass_mqtt::sensor::{
-    CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic, WaterTankSensor,
+    CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic, WaterBucketSensor,
+    WaterTankSensor,
 };
 use crate::hass_mqtt::switch::CapabilitySwitch;
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
@@ -180,6 +181,11 @@ pub async fn enumerate_entities_for_device(
     if d.has_h7145_feed() || d.water_tank().is_some() {
         entities.add(WaterTankSensor::new(d, state));
         entities.add(WaterTankProblem::new(d, state));
+    }
+
+    if d.has_water_bucket_feed() || d.water_bucket().is_some() {
+        entities.add(WaterBucketSensor::new(d, state));
+        entities.add(WaterBucketProblem::new(d, state));
     }
 
     if d.device_type() != DeviceType::Light {
