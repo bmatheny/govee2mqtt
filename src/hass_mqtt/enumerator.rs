@@ -3,7 +3,7 @@ use crate::hass_mqtt::binary_sensor::WaterTankProblem;
 use crate::hass_mqtt::button::ButtonConfig;
 use crate::hass_mqtt::climate::TargetTemperatureEntity;
 use crate::hass_mqtt::humidifier::Humidifier;
-use crate::hass_mqtt::instance::EntityList;
+use crate::hass_mqtt::instance::{EntityList, RemovedEntityConfig};
 use crate::hass_mqtt::light::DeviceLight;
 use crate::hass_mqtt::number::WorkModeNumber;
 use crate::hass_mqtt::scene::SceneConfig;
@@ -98,7 +98,7 @@ async fn entities_for_work_mode(
             continue;
         };
 
-        let range = work_mode.contiguous_value_range();
+        let range = work_mode.number_range();
 
         let show_as_preset = work_mode.should_show_as_preset()
             || quirk
@@ -128,6 +128,13 @@ async fn entities_for_work_mode(
                     }
                 }
             }
+        } else if work_mode.has_single_value_range() {
+            // Nothing to choose; withdraw the number that earlier
+            // versions offered, whose one value the device never reports
+            entities.add(RemovedEntityConfig::new(
+                "number",
+                WorkModeNumber::unique_id(d, &work_mode.name),
+            ));
         } else {
             let label = work_mode.label().to_string();
 

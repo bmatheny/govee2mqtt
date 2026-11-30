@@ -1,0 +1,63 @@
+{
+  "type": "devices.capabilities.work_mode",
+  "instance": "workMode",
+  "parameters": {
+    "dataType": "STRUCT",
+    "fields": [
+      {
+        "fieldName": "workMode",
+        "dataType": "ENUM",
+        "options": [
+          {
+            "name": "gearMode",
+            "value": 1
+          },
+          {
+            "name": "Auto",
+            "value": 3
+          },
+          {
+            "name": "Sleep",
+            "value": 5
+          }
+        ],
+        "required": true
+      },
+      {
+        "fieldName": "modeValue",
+        "dataType": "ENUM",
+        "options": [
+          {
+            "name": "gearMode",
+            "options": [
+              {
+                "name": "Low",
+                "value": 1
+              },
+              {
+                "name": "Medium",
+                "value": 2
+              },
+              {
+                "name": "High",
+                "value": 3
+              }
+            ],
+            "value": null
+          },
+          {
+            "defaultValue": 0,
+            "name": "Auto",
+            "value": null
+          },
+          {
+            "defaultValue": 0,
+            "name": "Sleep",
+            "value": null
+          }
+        ],
+        "required": true
+      }
+    ]
+  }
+}

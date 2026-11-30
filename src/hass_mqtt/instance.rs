@@ -21,13 +21,43 @@ pub async fn publish_entity_config<T: Serialize>(
 ) -> anyhow::Result<()> {
     // TODO: remember all published topics for future GC
 
-    let disco = state.get_hass_disco_prefix().await;
-    let topic = format!(
-        "{disco}/{integration}/{unique_id}/config",
-        unique_id = base.unique_id
-    );
+    let topic = discovery_topic(state, integration, &base.unique_id).await;
 
     client.publish_obj(topic, config).await
+}
+
+/// The Home Assistant discovery topic for an entity's config
+pub async fn discovery_topic(state: &StateHandle, integration: &str, unique_id: &str) -> String {
+    let disco = state.get_hass_disco_prefix().await;
+    format!("{disco}/{integration}/{unique_id}/config")
+}
+
+/// An entity that is no longer offered: publishing an empty config to
+/// its discovery topic makes Home Assistant remove it
+pub struct RemovedEntityConfig {
+    integration: &'static str,
+    unique_id: String,
+}
+
+impl RemovedEntityConfig {
+    pub fn new(integration: &'static str, unique_id: String) -> Self {
+        Self {
+            integration,
+            unique_id,
+        }
+    }
+}
+
+#[async_trait]
+impl EntityInstance for RemovedEntityConfig {
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        let topic = discovery_topic(state, self.integration, &self.unique_id).await;
+        client.publish(topic, "").await
+    }
+
+    async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone)]
@@ -71,5 +101,24 @@ impl EntityList {
                 .context("EntityList::notify_state")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::hass_mqtt::number::WorkModeNumber;
+    use crate::service::device::Device as ServiceDevice;
+
+    #[test]
+    fn removed_number_targets_the_numbers_unique_id() {
+        // A made-up device id; not a real device
+        let device = ServiceDevice::new("H7152", "AA:BB:CC:DD:EE:FF:00:11");
+        let removed =
+            RemovedEntityConfig::new("number", WorkModeNumber::unique_id(&device, "Auto"));
+        // The same unique id as the Auto number that earlier versions
+        // offered, so the empty config lands on its discovery topic
+        assert_eq!(removed.integration, "number");
+        assert_eq!(removed.unique_id, "gv2mqtt-AABBCCDDEEFF0011-auto-number");
     }
 }

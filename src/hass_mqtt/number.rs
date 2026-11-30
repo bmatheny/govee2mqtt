@@ -53,6 +53,21 @@ pub struct WorkModeNumber {
 }
 
 impl WorkModeNumber {
+    pub fn unique_id(device: &ServiceDevice, mode_name: &str) -> String {
+        format!(
+            "gv2mqtt-{id}-{mode}-number",
+            id = topic_safe_id(device),
+            mode = topic_safe_string(mode_name),
+        )
+    }
+
+    /// Whether `n` is a value that Home Assistant accepts for this number
+    fn in_range(&self, n: i64) -> bool {
+        let n = n as f32;
+        self.number.min.map(|min| n >= min).unwrap_or(true)
+            && self.number.max.map(|max| n <= max).unwrap_or(true)
+    }
+
     pub fn new(
         device: &ServiceDevice,
         state: &StateHandle,
@@ -77,11 +92,7 @@ impl WorkModeNumber {
         );
 
         let availability_topic = availability_topic();
-        let unique_id = format!(
-            "gv2mqtt-{id}-{mode}-number",
-            id = topic_safe_id(device),
-            mode = topic_safe_string(mode_name),
-        );
+        let unique_id = Self::unique_id(device, mode_name);
 
         Self {
             number: NumberConfig {
@@ -139,7 +150,7 @@ impl EntityInstance for WorkModeNumber {
                     // read the current parameter for that mode
 
                     if let Some(value) = cap.state.pointer("/value/modeValue") {
-                        if let Some(n) = value.as_i64() {
+                        if let Some(n) = value.as_i64().filter(|&n| self.in_range(n)) {
                             client.publish(state_topic, n.to_string()).await?;
                             return Ok(());
                         }
@@ -150,7 +161,11 @@ impl EntityInstance for WorkModeNumber {
 
         if let Some(work_mode) = self.work_mode.as_i64() {
             // FIXME: assuming humidifier, rename that field?
-            if let Some(n) = device.humidifier_param_by_mode.get(&(work_mode as u8)) {
+            if let Some(n) = device
+                .humidifier_param_by_mode
+                .get(&(work_mode as u8))
+                .filter(|&&n| self.in_range(n.into()))
+            {
                 client.publish(state_topic, n.to_string()).await?;
                 return Ok(());
             }
@@ -192,4 +207,70 @@ pub async fn mqtt_number_command(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::hass_mqtt::work_mode::ParsedWorkMode;
+    use crate::platform_api::{from_json, DeviceCapability};
+    use crate::service::state::State;
+    use std::sync::Arc;
+
+    // A made-up device id; not a real device
+    const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:00:11";
+
+    #[test]
+    fn gear_mode_number_range() {
+        let state = Arc::new(State::new());
+        let device = ServiceDevice::new("H7152", DEVICE_ID);
+        let cap: DeviceCapability =
+            from_json(include_str!("../../test-data/work-mode-dehumidifier.json")).unwrap();
+        let wm = ParsedWorkMode::with_capability(&cap).unwrap();
+        let gear = wm.mode_by_name("gearMode").unwrap();
+
+        let number = WorkModeNumber::new(
+            &device,
+            &state,
+            "gearMode".to_string(),
+            &gear.name,
+            gear.value.clone(),
+            gear.number_range(),
+        );
+        let config = serde_json::to_value(&number.number).unwrap();
+        assert_eq!(config["min"], 1.0);
+        assert_eq!(config["max"], 3.0);
+        assert_eq!(config["step"], 1.0);
+        // Same unique id as before, so the entity id is kept
+        assert_eq!(
+            config["unique_id"],
+            "gv2mqtt-AABBCCDDEEFF0011-gearmode-number"
+        );
+        assert_eq!(
+            WorkModeNumber::unique_id(&device, "gearMode"),
+            "gv2mqtt-AABBCCDDEEFF0011-gearmode-number"
+        );
+
+        assert!(!number.in_range(0));
+        assert!(number.in_range(1));
+        assert!(number.in_range(3));
+        assert!(!number.in_range(4));
+    }
+
+    #[test]
+    fn no_range_keeps_fallback() {
+        let state = Arc::new(State::new());
+        let device = ServiceDevice::new("H7152", DEVICE_ID);
+        let number = WorkModeNumber::new(
+            &device,
+            &state,
+            "Custom".to_string(),
+            "Custom",
+            2.into(),
+            None,
+        );
+        let config = serde_json::to_value(&number.number).unwrap();
+        assert_eq!(config["min"], 0.0);
+        assert_eq!(config["max"], 255.0);
+    }
 }

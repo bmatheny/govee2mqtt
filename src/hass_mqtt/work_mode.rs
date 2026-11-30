@@ -252,6 +252,33 @@ impl WorkMode {
         Some(min..max + 1)
     }
 
+    /// The range to offer as a number entity: the contiguous range if
+    /// there is one, else the span of the mode's integer option values
+    /// (for example gearMode's named Low 1, Medium 2, High 3), so that
+    /// Home Assistant never offers a value outside what the device takes.
+    pub fn number_range(&self) -> Option<Range<i64>> {
+        if let Some(range) = self.contiguous_value_range() {
+            return Some(range);
+        }
+        let values: Vec<i64> = self
+            .values
+            .iter()
+            .map(|v| v.value.as_i64())
+            .collect::<Option<_>>()?;
+        let min = *values.iter().min()?;
+        let max = *values.iter().max()?;
+        Some(min..max + 1)
+    }
+
+    /// Whether the mode's parameter can only take one value (for example
+    /// a dehumidifier's Auto with range 80..80); there is nothing to
+    /// choose, so it is not offered as a number.
+    pub fn has_single_value_range(&self) -> bool {
+        self.number_range()
+            .map(|r| r.end - r.start <= 1)
+            .unwrap_or(false)
+    }
+
     pub fn should_show_as_preset(&self) -> bool {
         self.contiguous_value_range().is_none() && self.values.is_empty()
     }
@@ -629,5 +656,68 @@ ParsedWorkMode {
 
         assert_eq!(wm.mode_by_name("Boiling").unwrap().default_value(), 0);
         assert_eq!(wm.mode_by_name("DIY").unwrap().default_value(), 1);
+    }
+
+    #[test]
+    fn dehumidifier_work_modes() {
+        // As reported by the Platform API for the H7151 and H7152
+        let cap: DeviceCapability =
+            from_json(include_str!("../../test-data/work-mode-dehumidifier.json")).unwrap();
+        let wm = ParsedWorkMode::with_capability(&cap).unwrap();
+
+        // gearMode's named Low/Medium/High become a 1..3 number,
+        // not the 0..255 fallback
+        let gear = wm.mode_by_name("gearMode").unwrap();
+        assert!(!gear.should_show_as_preset());
+        assert_eq!(gear.number_range(), Some(1..4));
+        assert!(!gear.has_single_value_range());
+        assert_eq!(gear.default_value(), 1);
+
+        // Auto's 80..80 has nothing to choose
+        let auto = wm.mode_by_name("Auto").unwrap();
+        assert!(!auto.should_show_as_preset());
+        assert_eq!(auto.number_range(), Some(80..81));
+        assert!(auto.has_single_value_range());
+
+        // Dryer is still a preset button
+        let dryer = wm.mode_by_name("Dryer").unwrap();
+        assert!(dryer.should_show_as_preset());
+        assert!(!dryer.has_single_value_range());
+
+        assert_eq!(wm.get_mode_names(), vec!["Auto", "Dryer", "gearMode"]);
+    }
+
+    #[test]
+    fn purifier_work_modes() {
+        // As reported by the Platform API for the H7123
+        let cap: DeviceCapability =
+            from_json(include_str!("../../test-data/work-mode-purifier.json")).unwrap();
+        let wm = ParsedWorkMode::with_capability(&cap).unwrap();
+
+        let gear = wm.mode_by_name("gearMode").unwrap();
+        assert!(!gear.should_show_as_preset());
+        assert_eq!(gear.number_range(), Some(1..4));
+        assert!(!gear.has_single_value_range());
+
+        for name in ["Auto", "Sleep"] {
+            let mode = wm.mode_by_name(name).unwrap();
+            assert!(mode.should_show_as_preset(), "{name}");
+            assert_eq!(mode.number_range(), None, "{name}");
+            assert!(!mode.has_single_value_range(), "{name}");
+        }
+    }
+
+    #[test]
+    fn existing_ranges_unchanged() {
+        // H7160-style humidifier: Manual 1..9 and Auto 40..80 stay numbers
+        let cap: DeviceCapability =
+            from_json(include_str!("../../test-data/work-mode-issue-81.json")).unwrap();
+        let wm = ParsedWorkMode::with_capability(&cap).unwrap();
+        let manual = wm.mode_by_name("Manual").unwrap();
+        assert_eq!(manual.number_range(), Some(1..10));
+        assert!(!manual.has_single_value_range());
+        let auto = wm.mode_by_name("Auto").unwrap();
+        assert_eq!(auto.number_range(), Some(40..81));
+        assert!(!auto.has_single_value_range());
     }
 }

@@ -390,6 +390,32 @@ impl Device {
         self.http_device_state.replace(state);
         self.last_http_device_state_update.replace(Utc::now());
         self.clear_scene_if_color_changed();
+        if let Some(percent) = self.platform_target_humidity() {
+            // The newest report wins: this replaces a guess or an older
+            // IoT value, and a later IoT frame replaces this
+            self.set_target_humidity(percent);
+        }
+    }
+
+    /// The target humidity in the Platform API state of a humidifier or
+    /// dehumidifier. Some models (H7145, H7151) report it as "", which
+    /// is no value.
+    fn platform_target_humidity(&self) -> Option<u8> {
+        if !matches!(
+            self.device_type(),
+            DeviceType::Humidifier | DeviceType::Dehumidifier
+        ) {
+            return None;
+        }
+        let cap = self.get_state_capability_by_instance("humidity")?;
+        if cap.kind != crate::platform_api::DeviceCapabilityKind::Range {
+            return None;
+        }
+        cap.state
+            .pointer("/value")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v <= 100)
+            .map(|v| v as u8)
     }
 
     pub fn set_undoc_device_info(
@@ -791,5 +817,106 @@ mod test {
 
         let device = Device::new("H6127", "ce");
         assert_eq!(device.name(), "H6127_CE");
+    }
+
+    // A made-up device id; not a real device
+    const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:00:11";
+
+    fn dehumidifier_info() -> HttpDeviceInfo {
+        serde_json::from_value(serde_json::json!({
+            "sku": "H7152",
+            "device": DEVICE_ID,
+            "deviceName": "Test Dehumidifier",
+            "type": "devices.types.dehumidifier",
+            "capabilities": [
+                {
+                    "type": "devices.capabilities.range",
+                    "instance": "humidity",
+                    "parameters": {
+                        "dataType": "INTEGER",
+                        "unit": "unit.percent",
+                        "range": {"min": 30, "max": 80, "precision": 1}
+                    }
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn humidity_state(sku: &str, value: serde_json::Value) -> HttpDeviceState {
+        serde_json::from_value(serde_json::json!({
+            "sku": sku,
+            "device": DEVICE_ID,
+            "capabilities": [
+                {
+                    "type": "devices.capabilities.work_mode",
+                    "instance": "workMode",
+                    "state": {"value": {"modeValue": 0, "workMode": 3}}
+                },
+                {
+                    "type": "devices.capabilities.range",
+                    "instance": "humidity",
+                    "state": {"value": value}
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn platform_target_humidity_replaces_guess() {
+        let mut device = Device::new("H7152", DEVICE_ID);
+        device.set_http_device_info(dehumidifier_info());
+        // Before the first poll, Home Assistant gets the minimum as a guess
+        assert_eq!(device.guess_target_humidity(30), 30);
+
+        device.set_http_device_state(humidity_state("H7152", serde_json::json!(60)));
+        assert_eq!(device.target_humidity_percent, Some(60));
+        assert_eq!(device.guess_target_humidity(30), 60);
+
+        device.set_http_device_state(humidity_state("H7152", serde_json::json!(45)));
+        assert_eq!(device.target_humidity_percent, Some(45));
+    }
+
+    #[test]
+    fn platform_empty_target_humidity_is_no_value() {
+        // The H7151 reports the target as ""
+        let mut device = Device::new("H7151", DEVICE_ID);
+        let mut info = dehumidifier_info();
+        info.sku = "H7151".to_string();
+        device.set_http_device_info(info);
+        device.set_http_device_state(humidity_state("H7151", serde_json::json!("")));
+        assert_eq!(device.target_humidity_percent, None);
+        assert_eq!(device.guess_target_humidity(30), 30);
+
+        // ... and does not wipe a value we already have
+        device.set_target_humidity(50);
+        device.set_http_device_state(humidity_state("H7151", serde_json::json!("")));
+        assert_eq!(device.target_humidity_percent, Some(50));
+    }
+
+    #[test]
+    fn newest_target_humidity_wins() {
+        let mut device = Device::new("H7152", DEVICE_ID);
+        device.set_http_device_info(dehumidifier_info());
+        device.set_http_device_state(humidity_state("H7152", serde_json::json!(60)));
+        // A device report after the poll (as the H7145's IoT frames do)
+        device.set_target_humidity(55);
+        assert_eq!(device.target_humidity_percent, Some(55));
+        // The next poll is newer again
+        device.set_http_device_state(humidity_state("H7152", serde_json::json!(60)));
+        assert_eq!(device.target_humidity_percent, Some(60));
+    }
+
+    #[test]
+    fn non_humidifier_humidity_state_ignored() {
+        // A device whose type is not a (de)humidifier
+        let mut device = Device::new("H5100", DEVICE_ID);
+        let mut info = dehumidifier_info();
+        info.sku = "H5100".to_string();
+        info.device_type = DeviceType::Thermometer;
+        device.set_http_device_info(info);
+        device.set_http_device_state(humidity_state("H5100", serde_json::json!(60)));
+        assert_eq!(device.target_humidity_percent, None);
     }
 }
