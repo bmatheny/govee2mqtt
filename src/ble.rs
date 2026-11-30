@@ -13,9 +13,10 @@ static MGR: Lazy<PacketManager> = Lazy::new(PacketManager::new);
 /// commands for them keep going through the Platform API.
 pub const H7145_FEED_SKUS: &[&str] = &["H7145", "H7148"];
 
-/// Humidifiers that report their Auto target humidity as `aa 05 03 TT`:
-/// the H7160 and every model in [`H7145_FEED_SKUS`]
-const AUTO_TARGET_SKUS: &[&str] = &["H7160", "H7145", "H7148"];
+/// Humidifiers that report their Auto target humidity as `aa 05 03 TT`
+/// with every other byte zero. The models in [`H7145_FEED_SKUS`] use a
+/// looser codec for the same frame, see [`HumidifierAutoMode::decode_feed`].
+const AUTO_TARGET_SKUS: &[&str] = &["H7160"];
 
 /// Dehumidifiers that report their water bucket in the `aa 17` frame
 /// over the AWS IoT feed. Only a notification codec is registered for
@@ -214,6 +215,13 @@ impl PacketManager {
             0x03,
             target_humidity,
         ));
+        // H7145: `aa 05 03 TT ..`; TT is the Auto target. Some units send
+        // other bytes after it (`aa 05 03 32 01`), so they are not checked.
+        all_codecs.push(PacketCodec::new(
+            H7145_FEED_SKUS,
+            HumidifierAutoMode::encode_feed,
+            HumidifierAutoMode::decode_feed,
+        ));
         all_codecs.push(packet!(
             &["H7160"],
             NotifyHumidifierNightlightParams,
@@ -284,17 +292,14 @@ impl PacketManager {
             0x00,
             scene,
         ));
-        // H7145: `aa 17 00 XX YY`; XX is the water tank state.
-        // YY has no known meaning.
-        all_codecs.push(packet!(
+        // H7145: `aa 17 .. XX YY ..`; XX (the 4th byte) is the water tank
+        // state. The 3rd byte is 00 on some units and 01 on others, and
+        // YY has no known meaning, so neither they nor the bytes after
+        // them are checked.
+        all_codecs.push(PacketCodec::new(
             H7145_FEED_SKUS,
-            NotifyWaterTank,
-            NotifyWaterTank,
-            0xaa,
-            0x17,
-            0x00,
-            flag,
-            unknown,
+            NotifyWaterTank::encode,
+            NotifyWaterTank::decode,
         ));
         // H7151/H7152: `aa 17 .. .. .. BB`; BB (the 6th byte) is the water
         // bucket state. The other bytes change on their own (the H7152
@@ -441,6 +446,19 @@ pub struct HumidifierAutoMode {
     pub target_humidity: TargetHumidity,
 }
 
+impl HumidifierAutoMode {
+    fn encode_feed(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("the H7145 Auto target frame is only ever received");
+    }
+
+    fn decode_feed(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        let data = feed_frame(data, &[0xaa, 0x05, 0x03])?;
+        Ok(GoveeBlePacket::NotifyHumidifierAutoMode(Self {
+            target_humidity: TargetHumidity(data[3]),
+        }))
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct NotifyHumidifierWorkMode {
     pub mode: u8,
@@ -468,7 +486,21 @@ pub struct NotifyWaterTank {
     pub unknown: u8,
 }
 
-/// The water tank state reported in the H7145 `aa 17 00 XX` frame
+impl NotifyWaterTank {
+    fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("NotifyWaterTank is only ever received");
+    }
+
+    fn decode(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        let data = feed_frame(data, &[0xaa, 0x17])?;
+        Ok(GoveeBlePacket::NotifyWaterTank(Self {
+            flag: data[3],
+            unknown: data[4],
+        }))
+    }
+}
+
+/// The water tank state reported in the 4th byte of the H7145 `aa 17` frame
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaterTank {
     Ok,
@@ -668,6 +700,14 @@ impl<'de> Deserialize<'de> for Base64HexBytes {
             .map_err(|e| D::Error::custom(format!("{e:#}")))?;
         Ok(Self(HexBytes(decoded)))
     }
+}
+
+/// Check a 20 byte IoT feed frame: its prefix and its XOR checksum
+fn feed_frame<'a>(data: &'a [u8], prefix: &[u8]) -> anyhow::Result<&'a [u8]> {
+    anyhow::ensure!(data.len() == 20, "expected a 20 byte frame");
+    anyhow::ensure!(data.starts_with(prefix), "expected prefix {prefix:02x?}");
+    anyhow::ensure!(calculate_checksum(&data[..19]) == data[19], "bad checksum");
+    Ok(data)
 }
 
 fn calculate_checksum(data: &[u8]) -> u8 {
@@ -937,6 +977,134 @@ mod test {
         }
     }
 
+    /// Frames as two other H7148 units (same firmware) sent them on
+    /// 2026-11-30, both off: the target frame carries an extra 01 after
+    /// the target, and the tank frame has 01 in its 3rd byte. Checksums
+    /// worked out for these bytes.
+    #[test]
+    fn h7148_frames_with_extra_bytes() {
+        let tank = |flag| GoveeBlePacket::NotifyWaterTank(NotifyWaterTank { flag, unknown: 0 });
+        let cases = [
+            (
+                "aa 05 03 32 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9f",
+                GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
+                    target_humidity: TargetHumidity(0x32),
+                }),
+            ),
+            // Not seen; any later byte is ignored the same way
+            (
+                "aa 05 03 32 01 00 00 07 00 00 00 00 00 00 00 00 00 00 00 98",
+                GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
+                    target_humidity: TargetHumidity(0x32),
+                }),
+            ),
+            (
+                "aa 17 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                tank(0x00),
+            ),
+            (
+                "aa 17 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                tank(0x01),
+            ),
+            (
+                "aa 1b 01 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 b1",
+                GoveeBlePacket::NotifyNightlightOnOff(NotifyNightlightOnOff {
+                    on: false,
+                    brightness: 1,
+                }),
+            ),
+            (
+                "aa 1b 01 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 b0",
+                GoveeBlePacket::NotifyNightlightOnOff(NotifyNightlightOnOff {
+                    on: true,
+                    brightness: 1,
+                }),
+            ),
+            (
+                "aa 1b 05 13 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 a2",
+                GoveeBlePacket::NotifyNightlightScene(NotifyNightlightScene { scene: 5 }),
+            ),
+        ];
+        for sku in H7145_FEED_SKUS {
+            for (hex, expect) in &cases {
+                let data = frame(hex);
+                assert_eq!(
+                    data[..19].iter().fold(0u8, |a, b| a ^ b),
+                    data[19],
+                    "checksum {hex}"
+                );
+                assert_eq!(&MGR.decode_for_sku(sku, &data), expect, "{sku} {hex}");
+            }
+            match MGR.decode_for_sku(sku, &frame(cases[0].0)) {
+                GoveeBlePacket::NotifyHumidifierAutoMode(m) => {
+                    assert_eq!(m.target_humidity.as_percent(), 50, "{sku}")
+                }
+                other => panic!("{sku}: unexpected {other:?}"),
+            }
+            assert_eq!(WaterTank::from_flag(0x01).label(), "Out of Water", "{sku}");
+
+            // A bad checksum, a short frame or a command echo stays generic
+            for hex in [
+                "aa 05 03 32 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9e",
+                "aa 17 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bc",
+                "aa 05 03 32 01",
+                "aa 17 01 01",
+                "3a 05 03 32 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f",
+                "3a 17 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2d",
+            ] {
+                assert!(
+                    matches!(
+                        MGR.decode_for_sku(sku, &frame(hex)),
+                        GoveeBlePacket::Generic(_)
+                    ),
+                    "{sku} {hex}"
+                );
+            }
+            // No set codec for the target, so control stays on the Platform API
+            assert!(MGR
+                .encode_for_sku(sku, &HumidifierAutoMode::default())
+                .is_err());
+        }
+
+        // The H7160 keeps its strict layout: extra bytes are not a target
+        assert!(matches!(
+            MGR.decode_for_sku(
+                "H7160",
+                &frame("aa 05 03 32 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9f")
+            ),
+            GoveeBlePacket::Generic(_)
+        ));
+        assert_eq!(
+            MGR.decode_for_sku(
+                "H7160",
+                &frame("aa 05 03 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 9e")
+            ),
+            GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
+                target_humidity: TargetHumidity(0x32),
+            })
+        );
+
+        // The dehumidifiers' `aa 17 01` frames are buckets, never a water tank
+        for sku in WATER_BUCKET_SKUS {
+            for (hex, flag) in [
+                (
+                    "aa 17 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                    0x00,
+                ),
+                (
+                    "aa 17 01 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+                    0x01,
+                ),
+            ] {
+                assert_eq!(
+                    MGR.decode_for_sku(sku, &frame(hex)),
+                    GoveeBlePacket::NotifyWaterBucket(NotifyWaterBucket { flag }),
+                    "{sku} {hex}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn h7145_codecs_do_not_reach_other_skus() {
         // The H7160 nightlight layout is different; the H7145 frames
@@ -1052,15 +1220,19 @@ mod test {
                 .is_err());
         }
 
-        // The humidifiers keep their water tank decoding
+        // The humidifiers keep their water tank decoding: the 6th byte
+        // is not a bucket for them, only the 4th byte counts
         for sku in H7145_FEED_SKUS {
-            assert!(matches!(
+            assert_eq!(
                 MGR.decode_for_sku(
                     sku,
                     &frame("aa 17 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 bc")
                 ),
-                GoveeBlePacket::Generic(_)
-            ));
+                GoveeBlePacket::NotifyWaterTank(NotifyWaterTank {
+                    flag: 0x00,
+                    unknown: 0,
+                })
+            );
             assert!(matches!(
                 MGR.decode_for_sku(
                     sku,
