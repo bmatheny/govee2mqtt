@@ -168,7 +168,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Apply tag to version
         run: ./scripts/apply-tag.sh
+      # The builder downloads cosign from GitHub releases on every run; that
+      # download failed once (curl 22, 2026-11-30), so try a second time.
       - name: Build and Publish Home Assistant Add On
+        id: addon_build
+        continue-on-error: true
+        uses: home-assistant/builder@2026.02.1
+        with:
+          args: |
+            --amd64 \
+            --aarch64 \
+            --target /data/addon
+      - name: Build and Publish Home Assistant Add On (retry)
+        if: steps.addon_build.outcome == 'failure'
         uses: home-assistant/builder@2026.02.1
         with:
           args: |
@@ -206,6 +218,17 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Test Build Home Assistant Add On
+        id: addon_test
+        continue-on-error: true
+        uses: home-assistant/builder@2026.02.1
+        with:
+          args: |
+            --test \
+            --amd64 \
+            --aarch64 \
+            --target /data/addon
+      - name: Test Build Home Assistant Add On (retry)
+        if: steps.addon_test.outcome == 'failure'
         uses: home-assistant/builder@2026.02.1
         with:
           args: |
