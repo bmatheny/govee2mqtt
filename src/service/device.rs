@@ -1,5 +1,6 @@
 use crate::ble::{
-    NotifyHumidifierNightlightParams, WaterBucket, WaterTank, H7145_FEED_SKUS, WATER_BUCKET_SKUS,
+    NotifyHumidifierNightlightParams, WaterBucket, WaterTank, H7145_FEED_SKUS, PURIFIER_ECHO_SKUS,
+    WATER_BUCKET_SKUS,
 };
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
@@ -12,6 +13,20 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
+
+/// How long after a purifier's confirmation of its mode a Platform API state
+/// must have been fetched to outrank that mode and gear level. The Platform
+/// API lags behind a command by 30 seconds to minutes, so a state fetched
+/// sooner than this after one can still show the old mode. A change at the
+/// unit's buttons sends no confirmation, so a state fetched this long after
+/// the last confirmation is believed over it.
+pub const PURIFIER_ECHO_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+
+/// The purifier's work mode that has a gear level (Platform `gearMode`)
+const PURIFIER_GEAR_MODE: u8 = 1;
+/// The gear levels (Low, Medium, High) that a purifier confirms in that mode
+const PURIFIER_GEAR_LEVELS: RangeInclusive<u8> = 1..=3;
 
 #[derive(Default, Clone, Debug)]
 pub struct Device {
@@ -42,6 +57,8 @@ pub struct Device {
     pub target_humidity_percent: Option<u8>,
     pub humidifier_work_mode: Option<u8>,
     pub humidifier_param_by_mode: HashMap<u8, u8>,
+    /// When a purifier last confirmed its work mode over the IoT feed
+    purifier_echo_at: Option<DateTime<Utc>>,
 
     /// The night light scene number last reported by the device over
     /// the IoT feed (or just set by us), and when; `None` for the
@@ -214,6 +231,48 @@ impl Device {
 
     pub fn set_humidifier_param(&mut self, mode: u8, param: u8) {
         self.humidifier_param_by_mode.insert(mode, param);
+    }
+
+    /// Whether this device confirms its work mode and gear level over the
+    /// IoT feed after a command
+    pub fn has_purifier_echo(&self) -> bool {
+        PURIFIER_ECHO_SKUS.contains(&self.sku.as_str())
+    }
+
+    /// Record a purifier's confirmation of its work mode, and its gear
+    /// level when in gear mode. The other modes have no level, so none is
+    /// recorded for them, and a level outside the gear range is ignored.
+    pub fn set_purifier_echo(&mut self, mode: u8, param: u8, now: DateTime<Utc>) {
+        self.set_humidifier_work_mode(mode);
+        if mode == PURIFIER_GEAR_MODE && PURIFIER_GEAR_LEVELS.contains(&param) {
+            self.set_humidifier_param(PURIFIER_GEAR_MODE, param);
+        }
+        self.purifier_echo_at.replace(now);
+    }
+
+    /// Whether a purifier's last confirmation wins over the Platform API's
+    /// state: until a state has been fetched at least `PURIFIER_ECHO_WINDOW`
+    /// after it. A state fetched sooner, such as the poll that follows a
+    /// command, can still be the old one, and it stays the only one we have
+    /// until the next poll, so the clock passing the window is not enough.
+    /// Always false for the other models.
+    pub fn purifier_echo_wins(&self) -> bool {
+        self.has_purifier_echo()
+            && self.purifier_echo_at.is_some_and(|at| {
+                self.last_http_device_state_update
+                    .is_none_or(|fetched| fetched - at < PURIFIER_ECHO_WINDOW)
+            })
+    }
+
+    /// The work mode that the IoT feed reported, if it is to be preferred
+    /// over the Platform API's: always for the models that have no
+    /// confirmation, and for a purifier only while its last confirmation
+    /// wins.
+    pub fn preferred_iot_work_mode(&self) -> Option<u8> {
+        if self.has_purifier_echo() && !self.purifier_echo_wins() {
+            return None;
+        }
+        self.humidifier_work_mode
     }
 
     /// Whether this device reports its state over the IoT feed in the

@@ -73,30 +73,37 @@ impl EntityInstance for WorkModeSelect {
             .await
             .expect("device to exist");
 
-        if let Some(mode_value) = device.humidifier_work_mode {
-            if let Ok(work_mode) = ParsedWorkMode::with_device(&device) {
-                let mode_value_json = json!(mode_value);
-                if let Some(mode) = work_mode.mode_for_value(&mode_value_json) {
-                    client
-                        .publish(&self.select.state_topic, mode.name.to_string())
-                        .await?;
-                }
-            }
-        } else {
-            let work_modes = ParsedWorkMode::with_device(&device)?;
-
-            if let Some(cap) = device.get_state_capability_by_instance("workMode") {
-                if let Some(mode_num) = cap.state.pointer("/value/workMode") {
-                    if let Some(mode) = work_modes.mode_for_value(mode_num) {
-                        return client
-                            .publish(&self.select.state_topic, mode.name.to_string())
-                            .await;
-                    }
-                }
-            }
+        if let Some(name) = reported_mode_name(&device)? {
+            client.publish(&self.select.state_topic, name).await?;
         }
         Ok(())
     }
+}
+
+/// The name of the work mode that the select should show, if known.
+/// The IoT feed's mode wins when there is one, except for a purifier
+/// once a Platform API state has been fetched well after its last
+/// confirmation: then the Platform API's does.
+pub(crate) fn reported_mode_name(device: &ServiceDevice) -> anyhow::Result<Option<String>> {
+    if let Some(mode_value) = device.preferred_iot_work_mode() {
+        if let Ok(work_mode) = ParsedWorkMode::with_device(device) {
+            let mode_value_json = json!(mode_value);
+            if let Some(mode) = work_mode.mode_for_value(&mode_value_json) {
+                return Ok(Some(mode.name.to_string()));
+            }
+        }
+    } else {
+        let work_modes = ParsedWorkMode::with_device(device)?;
+
+        if let Some(cap) = device.get_state_capability_by_instance("workMode") {
+            if let Some(mode_num) = cap.state.pointer("/value/workMode") {
+                if let Some(mode) = work_modes.mode_for_value(mode_num) {
+                    return Ok(Some(mode.name.to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub struct SceneModeSelect {

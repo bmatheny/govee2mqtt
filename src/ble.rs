@@ -23,6 +23,13 @@ const AUTO_TARGET_SKUS: &[&str] = &["H7160"];
 /// these, so commands for them keep going through the Platform API.
 pub const WATER_BUCKET_SKUS: &[&str] = &["H7151", "H7152"];
 
+/// Air purifiers that confirm each command they get through the cloud
+/// with a `3a 05 MM VV` frame over the AWS IoT feed, carrying the work
+/// mode and gear level they are now in. Only a notification codec is
+/// registered for these, so commands for them keep going through the
+/// Platform API, and every other model keeps ignoring `3a` frames.
+pub const PURIFIER_ECHO_SKUS: &[&str] = &["H7123"];
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct HexBytes(Vec<u8>);
 
@@ -310,6 +317,15 @@ impl PacketManager {
             NotifyWaterBucket::encode,
             NotifyWaterBucket::decode,
         ));
+        // H7123: `3a 05 MM VV ..`; MM is the work mode, numbered as in the
+        // Platform API workMode options (1 gear, 3 Auto, 5 Sleep), and VV the
+        // gear level (1 to 3) in mode 1, 0 in the others. The bytes after
+        // them (Auto sends 0x14 in the 6th) have no known meaning.
+        all_codecs.push(PacketCodec::new(
+            PURIFIER_ECHO_SKUS,
+            NotifyPurifierMode::encode,
+            NotifyPurifierMode::decode,
+        ));
         all_codecs.push(PacketCodec::new(
             &["Generic:Light"],
             SetSceneCode::encode,
@@ -580,6 +596,27 @@ impl WaterBucket {
     }
 }
 
+/// An air purifier's confirmation of its work mode and gear level
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct NotifyPurifierMode {
+    pub mode: u8,
+    pub param: u8,
+}
+
+impl NotifyPurifierMode {
+    fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("NotifyPurifierMode is only ever received");
+    }
+
+    fn decode(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        let data = feed_frame(data, &[0x3a, 0x05])?;
+        Ok(GoveeBlePacket::NotifyPurifierMode(Self {
+            mode: data[2],
+            param: data[3],
+        }))
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct SetSceneCode {
     code: u16,
@@ -660,6 +697,7 @@ pub enum GoveeBlePacket {
     NotifyNightlightScene(NotifyNightlightScene),
     NotifyWaterTank(NotifyWaterTank),
     NotifyWaterBucket(NotifyWaterBucket),
+    NotifyPurifierMode(NotifyPurifierMode),
 }
 
 #[derive(Debug)]
@@ -1253,6 +1291,103 @@ mod test {
         assert!(WaterBucket::Ok.is_ok());
         assert!(!WaterBucket::NotPlaced.is_ok());
         assert!(!WaterBucket::Unknown(0x42).is_ok());
+    }
+
+    /// The `3a 05 MM VV` frames an H7123 sent as each mode was chosen
+    #[test]
+    fn purifier_mode_frames() {
+        let mode =
+            |mode, param| GoveeBlePacket::NotifyPurifierMode(NotifyPurifierMode { mode, param });
+        let cases = [
+            // gear Medium, High and Low
+            (
+                "3a 05 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3c",
+                mode(1, 2),
+            ),
+            (
+                "3a 05 01 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3d",
+                mode(1, 3),
+            ),
+            (
+                "3a 05 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3f",
+                mode(1, 1),
+            ),
+            // Auto, which also sends a byte of unknown meaning
+            (
+                "3a 05 03 00 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 28",
+                mode(3, 0),
+            ),
+            // Sleep
+            (
+                "3a 05 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3a",
+                mode(5, 0),
+            ),
+        ];
+        for sku in PURIFIER_ECHO_SKUS {
+            for (hex, expect) in &cases {
+                let data = frame(hex);
+                assert_eq!(
+                    data[..19].iter().fold(0u8, |a, b| a ^ b),
+                    data[19],
+                    "checksum {hex}"
+                );
+                assert_eq!(&MGR.decode_for_sku(sku, &data), expect, "{sku} {hex}");
+            }
+
+            // Frames that are not intact, or not these, stay generic
+            for hex in [
+                // the gear Medium frame with a wrong checksum
+                "3a 05 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3d",
+                // too short, and too long
+                "3a 05 01 02",
+                "3a 05 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3c",
+                // other `3a` frames
+                "3a 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2d",
+                // the purifier is not asked for status, and its `aa` frames
+                // are not decoded
+                "aa 05 03 3c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 90",
+                "aa 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 bd",
+            ] {
+                assert!(
+                    matches!(
+                        MGR.decode_for_sku(sku, &frame(hex)),
+                        GoveeBlePacket::Generic(_)
+                    ),
+                    "{sku} {hex}"
+                );
+            }
+
+            // No set codec, so control stays on the Platform API
+            assert!(MGR
+                .encode_for_sku(sku, &NotifyPurifierMode::default())
+                .is_err());
+            assert!(MGR
+                .encode_for_sku(sku, &SetHumidifierMode { mode: 1, param: 1 })
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn purifier_mode_codec_does_not_reach_other_skus() {
+        // Every other model keeps treating `3a` frames as ignorable echoes
+        for sku in H7145_FEED_SKUS
+            .iter()
+            .chain(WATER_BUCKET_SKUS)
+            .chain(["H7160", "H7126", "H7141"].iter())
+        {
+            for hex in [
+                "3a 05 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3c",
+                "3a 05 03 00 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 28",
+            ] {
+                assert!(
+                    matches!(
+                        MGR.decode_for_sku(sku, &frame(hex)),
+                        GoveeBlePacket::Generic(_)
+                    ),
+                    "{sku} {hex}"
+                );
+            }
+        }
     }
 
     #[test]

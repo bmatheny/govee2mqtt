@@ -1,8 +1,10 @@
 use crate::ble::{
     Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierManualLevel,
     NotifyHumidifierMode, NotifyHumidifierNightlightParams, NotifyHumidifierWorkMode,
-    NotifyNightlightOnOff, NotifyNightlightScene, NotifyWaterBucket, NotifyWaterTank,
+    NotifyNightlightOnOff, NotifyNightlightScene, NotifyPurifierMode, NotifyWaterBucket,
+    NotifyWaterTank,
 };
+use crate::hass_mqtt::work_mode::ParsedWorkMode;
 use crate::lan_api::{DeviceColor, DeviceStatus};
 use crate::platform_api::from_json;
 use crate::service::device::Device;
@@ -11,6 +13,7 @@ use crate::undoc_api::{ms_timestamp, DeviceEntry, LoginAccountResponse, ParsedOn
 use crate::UndocApiArguments;
 use anyhow::Context;
 use async_channel::Receiver;
+use chrono::Utc;
 use mosquitto_rs::{Event, QoS};
 use serde::Deserialize;
 use std::time::Duration;
@@ -426,6 +429,17 @@ fn apply_decoded_packet(
         GoveeBlePacket::NotifyWaterBucket(NotifyWaterBucket { flag }) => {
             device.set_water_bucket_flag(flag);
         }
+        GoveeBlePacket::NotifyPurifierMode(NotifyPurifierMode { mode, param }) => {
+            // Only a mode that the device offers can be shown; anything else
+            // would hide the Platform API's state and show nothing instead
+            let offered = ParsedWorkMode::with_device(device)
+                .is_ok_and(|modes| modes.mode_for_value(&serde_json::json!(mode)).is_some());
+            if offered {
+                device.set_purifier_echo(mode, param, Utc::now());
+            } else {
+                log::debug!("Ignoring unknown work mode {mode} for {sku}");
+            }
+        }
         GoveeBlePacket::Generic(_) => {
             // Ignore packets that we can't decode
         }
@@ -535,7 +549,13 @@ async fn run_iot_subscriber(
 mod test {
     use super::*;
     use crate::ble::H7145_FEED_SKUS;
+    use crate::hass_mqtt::number::WorkModeNumber;
+    use crate::hass_mqtt::select::reported_mode_name;
     use crate::platform_api::{HttpDeviceInfo, HttpDeviceState};
+    use crate::service::device::PURIFIER_ECHO_WINDOW;
+    use crate::service::state::State;
+    use chrono::DateTime;
+    use std::sync::Arc;
 
     // A made-up device id; not a real device
     const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:00:11";
@@ -970,6 +990,338 @@ mod test {
             // A later guess never overwrites the device's value
             assert_eq!(device.guess_target_humidity(40), 80);
             assert_eq!(device.target_humidity_percent, Some(80));
+        }
+    }
+
+    // The frames an H7123 sent as each mode was chosen
+    const PURIFIER_MEDIUM: &str = "3a 05 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3c";
+    const PURIFIER_HIGH: &str = "3a 05 01 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3d";
+    const PURIFIER_LOW: &str = "3a 05 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3f";
+    const PURIFIER_AUTO: &str = "3a 05 03 00 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 28";
+    const PURIFIER_SLEEP: &str = "3a 05 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3a";
+
+    /// A device with a given work mode capability, as the Platform API
+    /// reports it for the model
+    fn work_mode_device(sku: &str, capability: &str) -> Device {
+        let cap: serde_json::Value = serde_json::from_str(capability).unwrap();
+        let info: HttpDeviceInfo = serde_json::from_value(serde_json::json!({
+            "sku": sku,
+            "device": DEVICE_ID,
+            "deviceName": "Test Device",
+            "type": "devices.types.air_purifier",
+            "capabilities": [cap]
+        }))
+        .unwrap();
+        let mut device = Device::new(sku, DEVICE_ID);
+        device.set_http_device_info(info);
+        device
+    }
+
+    fn purifier_device() -> Device {
+        work_mode_device(
+            "H7123",
+            include_str!("../../test-data/work-mode-purifier.json"),
+        )
+    }
+
+    /// The Platform API's report of the work mode and its value
+    fn work_mode_state(sku: &str, mode: u32, value: u32) -> HttpDeviceState {
+        serde_json::from_value(serde_json::json!({
+            "sku": sku,
+            "device": DEVICE_ID,
+            "capabilities": [
+                {
+                    "type": "devices.capabilities.work_mode",
+                    "instance": "workMode",
+                    "state": {"value": {"workMode": mode, "modeValue": value}}
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn mode_number(device: &Device, mode_name: &str) -> WorkModeNumber {
+        let work_modes = ParsedWorkMode::with_device(device).unwrap();
+        let mode = work_modes.mode_by_name(mode_name).unwrap();
+        WorkModeNumber::new(
+            device,
+            &Arc::new(State::new()),
+            mode_name.to_string(),
+            &mode.name,
+            mode.value.clone(),
+            mode.number_range(),
+        )
+    }
+
+    fn selected(device: &Device) -> Option<String> {
+        reported_mode_name(device).unwrap()
+    }
+
+    /// The Platform API's state, as fetched at a given time
+    fn fetched(device: &mut Device, state: HttpDeviceState, at: DateTime<Utc>) {
+        device.set_http_device_state(state);
+        device.last_http_device_state_update.replace(at);
+    }
+
+    #[test]
+    fn purifier_frames_set_mode_and_gear_level() {
+        let mut device = purifier_device();
+        let gear = mode_number(&device, "gearMode");
+        assert_eq!(selected(&device), None);
+        assert_eq!(gear.value_to_report(&device), None);
+
+        for (hex, mode_name, mode, gear_level) in [
+            (PURIFIER_MEDIUM, "gearMode", 1, Some(2)),
+            (PURIFIER_HIGH, "gearMode", 1, Some(3)),
+            (PURIFIER_LOW, "gearMode", 1, Some(1)),
+            // The gear level is kept for when gear mode comes back
+            (PURIFIER_AUTO, "Auto", 3, Some(1)),
+            (PURIFIER_SLEEP, "Sleep", 5, Some(1)),
+            (PURIFIER_MEDIUM, "gearMode", 1, Some(2)),
+        ] {
+            apply_iot(&mut device, &[hex]);
+            assert_eq!(device.humidifier_work_mode, Some(mode), "{hex}");
+            assert_eq!(selected(&device).as_deref(), Some(mode_name), "{hex}");
+            assert_eq!(gear.value_to_report(&device), gear_level, "{hex}");
+            // The mode tells us the parameter only for gear mode
+            assert_eq!(device.humidifier_param_by_mode.get(&3), None, "{hex}");
+            assert_eq!(device.humidifier_param_by_mode.get(&5), None, "{hex}");
+        }
+    }
+
+    #[test]
+    fn purifier_confirmation_message_is_applied() {
+        // The shape of the cloud message that carries a confirmation:
+        // a state with only a result, and the frame in op.command
+        let message = serde_json::json!({
+            "sku": "H7123",
+            "device": DEVICE_ID,
+            "cmd": "ptReal",
+            "type": 1,
+            "state": {"result": 1},
+            "op": {"command": [data_encoding::BASE64.encode(&[
+                0x3a, 0x05, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3c,
+            ])]},
+        })
+        .to_string();
+        let packet: Packet = from_json(&message).unwrap();
+        let (sku, device_id) = packet.sku_and_device().unwrap();
+        assert_eq!((sku, device_id), ("H7123", DEVICE_ID));
+
+        let mut device = purifier_device();
+        let mut status = device.iot_status_basis();
+        for cmd in &packet.op.as_ref().unwrap().command {
+            let decoded = cmd.decode_for_sku(sku);
+            assert_eq!(
+                decoded,
+                GoveeBlePacket::NotifyPurifierMode(NotifyPurifierMode { mode: 1, param: 2 })
+            );
+            apply_decoded_packet(&mut device, &mut status, sku, decoded);
+        }
+        assert_eq!(device.humidifier_work_mode, Some(1));
+        assert_eq!(device.humidifier_param_by_mode.get(&1), Some(&2));
+    }
+
+    #[test]
+    fn purifier_gear_level_must_be_a_gear_level() {
+        let mut device = purifier_device();
+        apply_iot(&mut device, &[PURIFIER_HIGH]);
+        for body in [
+            // No level, a level past High, and a level in another mode
+            vec![0x3a, 0x05, 0x01, 0x00],
+            vec![0x3a, 0x05, 0x01, 0x04],
+            vec![0x3a, 0x05, 0x03, 0x02],
+        ] {
+            let mut status = device.iot_status_basis();
+            let decoded = Base64HexBytes::with_bytes(body.clone()).decode_for_sku("H7123");
+            assert!(matches!(decoded, GoveeBlePacket::NotifyPurifierMode(_)));
+            apply_decoded_packet(&mut device, &mut status, "H7123", decoded);
+            assert_eq!(device.humidifier_work_mode, Some(body[2]));
+            assert_eq!(device.humidifier_param_by_mode.get(&1), Some(&3));
+            assert_eq!(device.humidifier_param_by_mode.get(&3), None);
+        }
+    }
+
+    #[test]
+    fn purifier_confirmation_outranks_platform_states_fetched_too_soon_after_it() {
+        let window = PURIFIER_ECHO_WINDOW;
+        let second = chrono::Duration::seconds(1);
+        assert_eq!(window, chrono::Duration::minutes(10));
+
+        // Govee's Platform API answers with the state from before the
+        // command: gear mode, Low
+        let stale = || work_mode_state("H7123", 1, 1);
+        let t0 = Utc::now();
+        let mut device = purifier_device();
+        fetched(&mut device, stale(), t0 - window);
+        let gear = mode_number(&device, "gearMode");
+        assert_eq!(selected(&device).as_deref(), Some("gearMode"));
+
+        // Auto is chosen, and confirmed
+        device.set_purifier_echo(3, 0, t0);
+        assert_eq!(selected(&device).as_deref(), Some("Auto"));
+
+        // The poll after the command, and any state fetched sooner than the
+        // window, still have the old state. Publishing at any of those times
+        // shows the confirmation.
+        for age in [second * 5, second * 30, window - second] {
+            fetched(&mut device, stale(), t0 + age);
+            assert_eq!(selected(&device).as_deref(), Some("Auto"), "{age}");
+            // No gear level was confirmed, so not the old state's either
+            assert_eq!(gear.value_to_report(&device), None, "{age}");
+        }
+
+        // A state fetched a full window after it is believed again, which is
+        // how a change at the unit's buttons gets through
+        fetched(&mut device, work_mode_state("H7123", 1, 3), t0 + window);
+        assert_eq!(selected(&device).as_deref(), Some("gearMode"));
+        assert_eq!(gear.value_to_report(&device), Some(3));
+
+        // A later confirmation wins again, and the state fetched before it
+        // does not count against it
+        let t1 = t0 + window + chrono::Duration::minutes(5);
+        device.set_purifier_echo(1, 2, t1);
+        assert_eq!(selected(&device).as_deref(), Some("gearMode"));
+        assert_eq!(gear.value_to_report(&device), Some(2));
+        fetched(&mut device, work_mode_state("H7123", 1, 3), t1 + second * 5);
+        assert_eq!(gear.value_to_report(&device), Some(2));
+        fetched(&mut device, work_mode_state("H7123", 1, 1), t1 + window);
+        assert_eq!(gear.value_to_report(&device), Some(1));
+    }
+
+    #[test]
+    fn purifier_confirmation_survives_the_stale_poll_until_the_next_one() {
+        // Sleep is commanded while the Platform API says gear mode, Low. The
+        // poll five seconds later still says that, and the next one is 15
+        // minutes after it, which is after the window.
+        let t0 = Utc::now();
+        let minute = chrono::Duration::minutes(1);
+        let mut device = purifier_device();
+        let gear = mode_number(&device, "gearMode");
+        fetched(&mut device, work_mode_state("H7123", 1, 1), t0 - minute);
+        device.set_purifier_echo(5, 0, t0);
+        fetched(
+            &mut device,
+            work_mode_state("H7123", 1, 1),
+            t0 + chrono::Duration::seconds(5),
+        );
+
+        // Whatever publishes during those minutes, such as a power
+        // confirmation or Home Assistant coming back, shows Sleep. No gear
+        // level was confirmed, and the Platform API's is the old one.
+        assert_eq!(selected(&device).as_deref(), Some("Sleep"));
+        assert_eq!(gear.value_to_report(&device), None);
+
+        // The poll that follows says Sleep
+        fetched(
+            &mut device,
+            work_mode_state("H7123", 5, 0),
+            t0 + minute * 15,
+        );
+        assert_eq!(selected(&device).as_deref(), Some("Sleep"));
+    }
+
+    #[test]
+    fn purifier_confirmation_beats_the_poll_after_it() {
+        let mut device = purifier_device();
+        let gear = mode_number(&device, "gearMode");
+        device.set_http_device_state(work_mode_state("H7123", 1, 1));
+
+        // The command's confirmation, then the poll five seconds later,
+        // which still has the old mode
+        apply_iot(&mut device, &[PURIFIER_HIGH]);
+        device.set_http_device_state(work_mode_state("H7123", 1, 1));
+        assert_eq!(selected(&device).as_deref(), Some("gearMode"));
+        assert_eq!(gear.value_to_report(&device), Some(3));
+
+        apply_iot(&mut device, &[PURIFIER_SLEEP]);
+        device.set_http_device_state(work_mode_state("H7123", 1, 1));
+        let confirmed = Utc::now();
+        assert_eq!(selected(&device).as_deref(), Some("Sleep"));
+        // Not the Platform API's stale Low, but the last confirmed level
+        assert_eq!(gear.value_to_report(&device), Some(3));
+
+        // A state fetched long after is believed again
+        fetched(
+            &mut device,
+            work_mode_state("H7123", 1, 2),
+            confirmed + PURIFIER_ECHO_WINDOW,
+        );
+        assert_eq!(selected(&device).as_deref(), Some("gearMode"));
+        assert_eq!(gear.value_to_report(&device), Some(2));
+    }
+
+    #[test]
+    fn purifier_confirmation_stands_without_a_platform_state() {
+        let mut device = purifier_device();
+        let gear = mode_number(&device, "gearMode");
+        device.set_purifier_echo(1, 2, Utc::now());
+        assert_eq!(selected(&device).as_deref(), Some("gearMode"));
+        assert_eq!(gear.value_to_report(&device), Some(2));
+    }
+
+    #[test]
+    fn purifier_ignores_a_mode_it_does_not_offer() {
+        let mut device = purifier_device();
+        let gear = mode_number(&device, "gearMode");
+        device.set_http_device_state(work_mode_state("H7123", 1, 2));
+
+        // A mode number that is not one of gear, Auto or Sleep
+        for mode in [0x00, 0x02, 0x07] {
+            let mut status = device.iot_status_basis();
+            let decoded =
+                Base64HexBytes::with_bytes(vec![0x3a, 0x05, mode, 0x01]).decode_for_sku("H7123");
+            assert!(matches!(decoded, GoveeBlePacket::NotifyPurifierMode(_)));
+            apply_decoded_packet(&mut device, &mut status, "H7123", decoded);
+            assert_eq!(device.humidifier_work_mode, None, "{mode}");
+            assert!(!device.purifier_echo_wins(), "{mode}");
+            assert_eq!(selected(&device).as_deref(), Some("gearMode"), "{mode}");
+            assert_eq!(gear.value_to_report(&device), Some(2), "{mode}");
+        }
+
+        // Nor is one applied to a device that has not told us its modes
+        let mut bare = Device::new("H7123", DEVICE_ID);
+        apply_iot(&mut bare, &[PURIFIER_MEDIUM]);
+        assert_eq!(bare.humidifier_work_mode, None);
+        assert!(!bare.purifier_echo_wins());
+    }
+
+    #[test]
+    fn other_models_do_not_use_the_purifier_confirmation() {
+        let manual_and_auto = include_str!("../../test-data/work-mode-issue-81.json");
+
+        for sku in ["H7160", "H7145", "H7148", "H7151", "H7152"] {
+            let mut device = work_mode_device(sku, manual_and_auto);
+            let manual = mode_number(&device, "Manual");
+            let auto = mode_number(&device, "Auto");
+
+            // The Platform API says Manual, level 5
+            device.set_http_device_state(work_mode_state(sku, 1, 5));
+            assert_eq!(selected(&device).as_deref(), Some("Manual"), "{sku}");
+            assert_eq!(manual.value_to_report(&device), Some(5), "{sku}");
+            assert_eq!(auto.value_to_report(&device), None, "{sku}");
+
+            // The IoT feed says Auto, 60 %, and Manual level 9. It is the
+            // select's choice, however old the Platform API's state is; the
+            // Platform API still wins for the number of the mode that it
+            // reports
+            device.set_humidifier_work_mode(3);
+            device.set_humidifier_param(3, 60);
+            device.set_humidifier_param(1, 9);
+            assert!(!device.purifier_echo_wins(), "{sku}");
+            assert_eq!(device.preferred_iot_work_mode(), Some(3), "{sku}");
+            for fetched_at in [Utc::now(), Utc::now() + chrono::Duration::days(365)] {
+                device.last_http_device_state_update.replace(fetched_at);
+                assert_eq!(selected(&device).as_deref(), Some("Auto"), "{sku}");
+                assert_eq!(manual.value_to_report(&device), Some(5), "{sku}");
+                assert_eq!(auto.value_to_report(&device), Some(60), "{sku}");
+            }
+
+            // A confirmation frame changes nothing for them
+            apply_iot(&mut device, &[PURIFIER_MEDIUM]);
+            assert_eq!(device.humidifier_work_mode, Some(3), "{sku}");
+            assert_eq!(device.humidifier_param_by_mode.get(&1), Some(&9), "{sku}");
+            assert!(!device.purifier_echo_wins(), "{sku}");
         }
     }
 }

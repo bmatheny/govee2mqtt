@@ -143,7 +143,35 @@ impl EntityInstance for WorkModeNumber {
             .await
             .expect("device to exist");
 
-        if let Some(cap) = device.get_state_capability_by_instance("workMode") {
+        if let Some(n) = self.value_to_report(&device) {
+            client.publish(state_topic, n.to_string()).await?;
+            return Ok(());
+        }
+
+        // We might get some data to report later, so this is just debug for now
+        log::debug!(
+            "Don't know how to report state for {} workMode {} value",
+            self.device_id,
+            self.mode_name
+        );
+
+        Ok(())
+    }
+}
+
+impl WorkModeNumber {
+    /// The value that this number should show, if known
+    pub(crate) fn value_to_report(&self, device: &ServiceDevice) -> Option<i64> {
+        // A purifier's confirmation of its mode and gear level outranks
+        // the Platform API's state until that has been fetched well after
+        // it, as it can still show the mode from before the command
+        let platform_state = if device.purifier_echo_wins() {
+            None
+        } else {
+            device.get_state_capability_by_instance("workMode")
+        };
+
+        if let Some(cap) = platform_state {
             if let Some(work_mode) = cap.state.pointer("/value/workMode") {
                 if *work_mode == self.work_mode {
                     // The current mode matches us, so it is valid to
@@ -151,8 +179,7 @@ impl EntityInstance for WorkModeNumber {
 
                     if let Some(value) = cap.state.pointer("/value/modeValue") {
                         if let Some(n) = value.as_i64().filter(|&n| self.in_range(n)) {
-                            client.publish(state_topic, n.to_string()).await?;
-                            return Ok(());
+                            return Some(n);
                         }
                     }
                 }
@@ -166,19 +193,11 @@ impl EntityInstance for WorkModeNumber {
                 .get(&(work_mode as u8))
                 .filter(|&&n| self.in_range(n.into()))
             {
-                client.publish(state_topic, n.to_string()).await?;
-                return Ok(());
+                return Some((*n).into());
             }
         }
 
-        // We might get some data to report later, so this is just debug for now
-        log::debug!(
-            "Don't know how to report state for {} workMode {} value",
-            self.device_id,
-            self.mode_name
-        );
-
-        Ok(())
+        None
     }
 }
 
